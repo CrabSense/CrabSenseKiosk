@@ -1,0 +1,513 @@
+using System.Net;
+using System.Text.Json;
+using CrabSenseKiosk.DTOs;
+using CrabSenseKiosk.Services;
+using CrabSenseKiosk.Services.Rail;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Xunit;
+
+namespace CrabSenseKiosk.Tests;
+
+// 2026-11-29 20:30 (+07): thử luồng khung ray với máy chủ và mạch giả.
+public sealed class RailTests : IDisposable
+{
+    private const string Device = "RailCam-AB12";
+    private const string Url = "http://192.168.1.50";
+    private readonly string _folder = Path.Combine(Path.GetTempPath(), "rail-test-" + Guid.NewGuid().ToString("N"));
+    private readonly Server _server = new();
+    private readonly Board _board = new();
+    private readonly RailSpool _spool;
+    private readonly RailRunner _runner;
+    private DateTime _now = new(2026, 11, 29, 0, 0, 0, DateTimeKind.Utc);
+
+    public RailTests()
+    {
+        _spool = new RailSpool(_folder);
+        _runner = new RailRunner(
+            _server, _board, _spool,
+            new RailOptions { LostAfterSeconds = 20, BoardLostSeconds = 5, MoveTimeoutSeconds = 60 },
+            NullLogger<RailRunner>.Instance,
+            () => _now,
+            (time, _) =>
+            {
+                _now += time;
+                return Task.CompletedTask;
+            });
+    }
+
+    public void Dispose() => Directory.Delete(_folder, true);
+
+    private static RailJob Job(string kind = "scheduled", string? phase = "received", int attempts = 0, bool lamp = false)
+        => new(Guid.NewGuid(), kind, kind is "home" or "manual" ? null : Guid.NewGuid(),
+            120.5m, 40m, phase, kind == "manual" ? "x" : null, kind == "manual" ? -15m : null,
+            Guid.NewGuid(), attempts, 2, 80, 500, lamp, 800m, 600m, "B-01", kind != "home");
+
+    private Task Once() => _runner.RunOnceAsync(Device, Url, default);
+
+    [Fact]
+    public async Task Capture_moves_reports_stop_then_uploads_picture()
+    {
+        var job = _server.Job = Job(lamp: true);
+
+        await Once();
+
+        Assert.Equal(new[] { "stopped", "upload" }, _server.Events);
+        var move = _board.Commands.First(c => c.Command == "move");
+        Assert.Equal((120.5m, 40m, 800m, 600m, 80), (move.X, move.Z, move.MaxX, move.MaxZ, move.Speed));
+        Assert.Equal($"k-{job.RunId:N}-0", move.Id);
+        Assert.Equal(new[] { "move", "lamp1", "capture", "lamp0" }, _board.Log);
+        var upload = Assert.Single(_server.Uploads);
+        Assert.Equal((job.BoxId!.Value, job.RunId!.Value, (decimal?)120.5m), (upload.BoxId, upload.RunId, upload.X));
+        Assert.Empty(_spool.Pending(Device));
+    }
+
+    [Fact]
+    public async Task Stopped_job_captures_without_reporting_stop_again()
+    {
+        _server.Job = Job(phase: "stopped", attempts: 1);
+
+        await Once();
+
+        Assert.Equal(new[] { "upload" }, _server.Events);
+        Assert.EndsWith("-1-s", _board.Commands[0].Id);
+    }
+
+    [Fact]
+    public async Task Offline_board_takes_no_job()
+    {
+        _board.Online = false;
+        _server.Job = Job();
+
+        await Once();
+
+        Assert.Equal(0, _server.Asked);
+    }
+
+    [Fact]
+    public async Task Home_reports_homed_with_position()
+    {
+        _server.Job = Job("home");
+
+        await Once();
+
+        var report = Assert.Single(_server.Reports);
+        Assert.Equal(("homed", (decimal?)0m, (decimal?)0m), (report.Event, report.X, report.Z));
+    }
+
+    [Fact]
+    public async Task Home_without_origin_ends_the_job_with_a_reason()
+    {
+        _server.Job = Job("home");
+        _board.Refuse = "no_origin";
+
+        await Once();
+
+        var report = Assert.Single(_server.Reports);
+        Assert.Equal("fail", report.Event);
+        Assert.Contains("setzero", report.Reason);
+    }
+
+    [Fact]
+    public async Task Capture_without_origin_is_a_fault()
+    {
+        _server.Job = Job();
+        _board.Refuse = "no_origin";
+
+        await Once();
+
+        Assert.Equal("fault", Assert.Single(_server.Reports).Event);
+    }
+
+    [Fact]
+    public async Task Point_outside_limits_fails_the_attempt_only()
+    {
+        _server.Job = Job();
+        _board.Refuse = "limit";
+
+        await Once();
+
+        Assert.Equal("fail", Assert.Single(_server.Reports).Event);
+        Assert.Empty(_server.Uploads);
+    }
+
+    [Fact]
+    public async Task Manual_move_sends_relative_distance_and_reports_moved()
+    {
+        _server.Job = Job("manual");
+
+        await Once();
+
+        var jog = _board.Commands[0];
+        Assert.Equal(("jog", "x", (decimal?)-15m), (jog.Command, jog.Axis, jog.Distance));
+        Assert.Equal("moved", Assert.Single(_server.Reports).Event);
+    }
+
+    [Fact]
+    public async Task Missing_picture_fails_the_attempt()
+    {
+        _server.Job = Job();
+        _board.Picture = null;
+
+        await Once();
+
+        Assert.Equal(new[] { "stopped", "fail" }, _server.Events);
+    }
+
+    [Fact]
+    public async Task Cancelled_job_stops_the_board_and_reports_nothing()
+    {
+        _server.Job = Job();
+        _board.MovingFor = 100;
+        _server.OnAsk = count =>
+        {
+            if (count > 1)
+                _server.Job = null;
+        };
+
+        await Once();
+
+        Assert.Contains("stop", _board.Log);
+        Assert.Empty(_server.Reports);
+        Assert.Empty(_server.Uploads);
+    }
+
+    [Fact]
+    public async Task Board_that_forgets_the_command_is_a_fault()
+    {
+        _server.Job = Job();
+        _board.Forgets = true;
+
+        await Once();
+
+        Assert.Equal("fault", Assert.Single(_server.Reports).Event);
+    }
+
+    [Fact]
+    public async Task Board_silent_during_motion_is_a_fault()
+    {
+        _server.Job = Job();
+        _board.SilentAfterCommand = true;
+
+        await Once();
+
+        Assert.Equal("fault", Assert.Single(_server.Reports).Event);
+        Assert.Contains("stop", _board.Log);
+    }
+
+    [Fact]
+    public async Task Motion_that_never_ends_times_out()
+    {
+        _server.Job = Job();
+        _board.MovingFor = int.MaxValue;
+
+        await Once();
+
+        Assert.Equal("fault", Assert.Single(_server.Reports).Event);
+        Assert.Contains("stop", _board.Log);
+    }
+
+    [Fact]
+    public async Task Short_outage_retries_and_sends_in_order()
+    {
+        _server.Job = Job();
+        _server.DownForSends = 3;
+
+        await Once();
+
+        Assert.Equal(new[] { "stopped", "upload" }, _server.Events);
+        Assert.Null(_spool.KeptReport(Device));
+        Assert.Empty(_spool.Pending(Device));
+    }
+
+    [Fact]
+    public async Task Long_outage_keeps_picture_then_reports_lost_before_sending_it()
+    {
+        var job = _server.Job = Job();
+        _server.Down = true;
+        _server.StayReachableForJobs = true;
+
+        await Once();
+
+        Assert.Empty(_server.Events);
+        Assert.Equal(job.RunId, Assert.Single(_spool.Pending(Device)).RunId);
+        Assert.Equal("lost", _spool.KeptReport(Device)!.Event);
+
+        // Còn mất liên lạc thì không nhận việc mới.
+        var asked = _server.Asked;
+        await Once();
+        Assert.Equal(asked, _server.Asked);
+
+        _server.Down = false;
+        _server.Job = null;
+        await Once();
+
+        Assert.Equal(new[] { "lost", "upload" }, _server.Events);
+        Assert.Empty(_spool.Pending(Device));
+        Assert.Null(_spool.KeptReport(Device));
+    }
+
+    [Fact]
+    public async Task Kept_picture_of_the_open_run_is_sent_instead_of_taking_a_new_one()
+    {
+        var job = _server.Job = Job(phase: "received");
+        _spool.Save(new RailImage(Device, job.BoxId!.Value, job.RunId!.Value, 120.5m, 40m), Board.Jpeg);
+
+        await Once();
+
+        Assert.Equal(new[] { "stopped", "upload" }, _server.Events);
+        Assert.Empty(_board.Commands);
+        Assert.Empty(_spool.Pending(Device));
+    }
+
+    [Fact]
+    public async Task Refused_old_picture_is_dropped()
+    {
+        _spool.Save(new RailImage(Device, Guid.NewGuid(), Guid.NewGuid(), 1m, 1m), Board.Jpeg);
+        _server.UploadAnswer = RailSend.Rejected;
+
+        await Once();
+
+        Assert.Empty(_spool.Pending(Device));
+    }
+
+    [Fact]
+    public async Task Idle_server_stops_a_leftover_kiosk_command_only()
+    {
+        _board.State = new BoardRail("moving", true, 1, 1, "serial", null, null, true);
+        await Once();
+        Assert.DoesNotContain("stop", _board.Log);
+
+        _board.State = new BoardRail("moving", true, 1, 1, "k-abc-0", null, null, true);
+        await Once();
+        Assert.Contains("stop", _board.Log);
+    }
+
+    [Fact]
+    public void Worker_picks_live_approved_rail_boards_and_configured_ones()
+    {
+        var telemetry = new TelemetryService();
+        var registry = new ControllerRegistry();
+        void Send(string code, string unit, string sensor) => telemetry.Store(new TelemetryPayload
+        {
+            DeviceCode = code, Mac = code, IpAddress = "192.168.1.9",
+            Readings = [new TelemetryReadingDto { Pin = 1, SensorCode = sensor, Unit = unit }]
+        });
+        Send("Rail-Ok", "run", "m1");
+        Send("Rail-Pending", "run", "m1");
+        Send("Sensor", "C", "temp");
+        Send("Rail-Blocked", "run", "m1");
+        registry.Set("Rail-Ok", "Approved");
+        registry.Set("Sensor", "Approved");
+        registry.Set("Rail-Blocked", "Revoked");
+        var options = new RailOptions
+        {
+            Controllers = new() { ["Rail-Fixed"] = "192.168.1.77", ["Rail-Blocked"] = "192.168.1.78" }
+        };
+        var worker = new RailWorker(telemetry, registry, _runner, Options.Create(options),
+            NullLogger<RailWorker>.Instance);
+
+        var boards = worker.Boards(DateTime.UtcNow).OrderBy(b => b.Device).ToList();
+
+        Assert.Equal(new[] { ("Rail-Fixed", "http://192.168.1.77"), ("Rail-Ok", "http://192.168.1.9") }, boards);
+        Assert.Single(worker.Boards(DateTime.UtcNow.AddMinutes(5)));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, RailSend.Accepted)]
+    [InlineData(HttpStatusCode.Conflict, RailSend.Rejected)]
+    [InlineData(HttpStatusCode.BadRequest, RailSend.Rejected)]
+    [InlineData(HttpStatusCode.Unauthorized, RailSend.Unreachable)]
+    [InlineData(HttpStatusCode.InternalServerError, RailSend.Unreachable)]
+    public async Task Backend_upload_uses_edge_key_and_form_fields(HttpStatusCode status, RailSend expected)
+    {
+        var run = Guid.NewGuid();
+        var handler = new Handler(async request =>
+        {
+            Assert.Equal("/api/rails/jobs/image", request.RequestUri!.AbsolutePath);
+            Assert.Equal("edge", request.Headers.GetValues("X-Edge-Key").Single());
+            var text = await request.Content!.ReadAsStringAsync();
+            Assert.Contains("name=deviceCode", text);
+            Assert.Contains(run.ToString(), text);
+            Assert.Contains("120.5", text);
+            Assert.Contains("image/jpeg", text);
+            return new HttpResponseMessage(status);
+        });
+        var client = new RailBackendClient(new Factory(handler),
+            Options.Create(new EdgeGatewayOptions { BackendUrl = "https://cloud.example/", ApiKey = "edge" }),
+            NullLogger<RailBackendClient>.Instance);
+
+        var result = await client.UploadAsync(
+            new RailImage(Device, Guid.NewGuid(), run, 120.5m, 40m), Board.Jpeg, default);
+
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public async Task Backend_job_reads_camel_case_and_report_sends_event_name()
+    {
+        var runId = Guid.NewGuid();
+        var handler = new Handler(async request =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return Reply($$$"""{"success":true,"data":{"railId":"{{{Guid.NewGuid()}}}","kind":"home","runId":"{{{runId}}}","attempts":0,"speedMmPerSec":50,"maxX":800,"maxZ":600,"homed":false}}""");
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            Assert.Equal("homed", json.RootElement.GetProperty("event").GetString());
+            Assert.Equal(Device, json.RootElement.GetProperty("deviceCode").GetString());
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        var client = new RailBackendClient(new Factory(handler),
+            Options.Create(new EdgeGatewayOptions { BackendUrl = "http://localhost:5080", ApiKey = "edge" }),
+            NullLogger<RailBackendClient>.Instance);
+
+        var answer = await client.GetJobAsync(Device, default);
+        Assert.True(answer.Reached);
+        Assert.Equal((runId, "home", 50), (answer.Job!.RunId!.Value, answer.Job.Kind, answer.Job.SpeedMmPerSec));
+        Assert.Equal(RailSend.Accepted, await client.ReportAsync(new RailReport(Device, "homed"), default));
+    }
+
+    [Fact]
+    public async Task Board_client_reads_status_sends_lean_command_and_checks_jpeg()
+    {
+        var picture = Board.Jpeg;
+        var handler = new Handler(async request =>
+        {
+            switch (request.RequestUri!.AbsolutePath)
+            {
+                case "/api/status":
+                    return Reply("""{"deviceCode":"x","m1":0,"rail":{"state":"moving","homed":true,"x":12.5,"z":0,"lastId":"k-1","result":"","error":"","camera":true,"lamp":0}}""");
+                case "/api/command":
+                    Assert.NotNull(request.Content!.Headers.ContentLength);
+                    Assert.Equal("""{"command":"lamp","on":1}""", await request.Content.ReadAsStringAsync());
+                    return Reply("""{"success":false,"error":"busy"}""");
+                default:
+                    return new HttpResponseMessage { Content = new ByteArrayContent(picture) };
+            }
+        });
+        var client = new RailBoardClient(new Factory(handler), NullLogger<RailBoardClient>.Instance);
+
+        var state = await client.StatusAsync(Url, default);
+        Assert.True(state!.Moving);
+        Assert.Equal(12.5m, state.X);
+        Assert.Equal(new BoardReply(true, false, "busy"),
+            await client.SendAsync(Url, new BoardCommand("lamp", On: 1), default));
+        Assert.Equal(picture, await client.CaptureAsync(Url, default));
+        picture = [1, 2, 3, 4, 5, 6];
+        Assert.Null(await client.CaptureAsync(Url, default));
+    }
+
+    private static HttpResponseMessage Reply(string json)
+        => new() { Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json") };
+
+    private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> answer) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => answer(request);
+    }
+
+    private sealed class Factory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
+    private sealed class Server : IRailBackend
+    {
+        public RailJob? Job;
+        public int Asked;
+        public bool Down;
+        public bool StayReachableForJobs;
+        public int DownForSends;
+        public RailSend UploadAnswer = RailSend.Accepted;
+        public Action<int>? OnAsk;
+        public List<string> Events { get; } = [];
+        public List<RailReport> Reports { get; } = [];
+        public List<RailImage> Uploads { get; } = [];
+
+        public Task<RailJobAnswer> GetJobAsync(string deviceCode, CancellationToken ct)
+        {
+            Asked++;
+            OnAsk?.Invoke(Asked);
+            return Task.FromResult(Down && !StayReachableForJobs
+                ? new RailJobAnswer(false, null)
+                : new RailJobAnswer(true, Job));
+        }
+
+        private bool Blocked()
+        {
+            if (Down)
+                return true;
+            if (DownForSends <= 0)
+                return false;
+            DownForSends--;
+            return true;
+        }
+
+        public Task<RailSend> ReportAsync(RailReport report, CancellationToken ct)
+        {
+            if (Blocked())
+                return Task.FromResult(RailSend.Unreachable);
+            Events.Add(report.Event);
+            Reports.Add(report);
+            return Task.FromResult(RailSend.Accepted);
+        }
+
+        public Task<RailSend> UploadAsync(RailImage image, byte[] jpeg, CancellationToken ct)
+        {
+            if (Blocked())
+                return Task.FromResult(RailSend.Unreachable);
+            Events.Add("upload");
+            Uploads.Add(image);
+            return Task.FromResult(UploadAnswer);
+        }
+    }
+
+    private sealed class Board : IRailBoard
+    {
+        public static readonly byte[] Jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 0xFF, 0xD9];
+        public bool Online = true;
+        public bool Forgets;
+        public bool SilentAfterCommand;
+        public int MovingFor = 2;
+        public string? Refuse;
+        public byte[]? Picture = Jpeg;
+        public BoardRail State = new("idle", true, 0, 0, null, null, null, true);
+        public List<BoardCommand> Commands { get; } = [];
+        public List<string> Log { get; } = [];
+        private BoardCommand? _running;
+        private int _left;
+
+        public Task<BoardRail?> StatusAsync(string baseUrl, CancellationToken ct)
+        {
+            if (!Online || (SilentAfterCommand && _running is not null))
+                return Task.FromResult<BoardRail?>(null);
+            if (_running is { } command)
+            {
+                var done = _left-- <= 0;
+                State = new BoardRail(
+                    done ? "idle" : "moving", true,
+                    done ? command.X ?? 0 : 1, done ? command.Z ?? 0 : 1,
+                    Forgets ? null : command.Id, done ? "done" : "", null, true);
+            }
+            return Task.FromResult<BoardRail?>(State);
+        }
+
+        public Task<BoardReply> SendAsync(string baseUrl, BoardCommand command, CancellationToken ct)
+        {
+            Log.Add(command.Command == "lamp" ? $"lamp{command.On}" : command.Command);
+            if (command.Command is "lamp" or "stop")
+                return Task.FromResult(new BoardReply(true, true, null));
+            Commands.Add(command);
+            if (Refuse is not null)
+                return Task.FromResult(new BoardReply(true, false, Refuse));
+            _running = command;
+            _left = MovingFor;
+            return Task.FromResult(new BoardReply(true, true, null));
+        }
+
+        public Task<byte[]?> CaptureAsync(string baseUrl, CancellationToken ct)
+        {
+            Log.Add("capture");
+            return Task.FromResult(Picture);
+        }
+    }
+}
