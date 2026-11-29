@@ -24,17 +24,20 @@ public sealed class RailTests : IDisposable
     public RailTests()
     {
         _spool = new RailSpool(_folder);
-        _runner = new RailRunner(
-            _server, _board, _spool,
-            new RailOptions { LostAfterSeconds = 20, BoardLostSeconds = 5, MoveTimeoutSeconds = 60 },
-            NullLogger<RailRunner>.Instance,
-            () => _now,
-            (time, _) =>
-            {
-                _now += time;
-                return Task.CompletedTask;
-            });
+        _runner = NewRunner(_spool);
     }
+
+    private RailRunner NewRunner(RailSpool spool) => new(
+        _server, _board, spool,
+        new RailOptions { LostAfterSeconds = 20, BoardLostSeconds = 5, MoveTimeoutSeconds = 60 },
+        NullLogger<RailRunner>.Instance,
+        () => _now,
+        (time, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            _now += time;
+            return Task.CompletedTask;
+        });
 
     public void Dispose() => Directory.Delete(_folder, true);
 
@@ -273,15 +276,193 @@ public sealed class RailTests : IDisposable
         Assert.Empty(_spool.Pending(Device));
     }
 
+    // 2026-11-29 23:00 (+07): ảnh chưa gửi được không bao giờ bị tự xóa, kể cả khi khởi động lại.
     [Fact]
-    public async Task Refused_old_picture_is_dropped()
+    public async Task Refused_old_picture_is_kept_aside_and_tried_again_after_restart()
     {
-        _spool.Save(new RailImage(Device, Guid.NewGuid(), Guid.NewGuid(), 1m, 1m), Board.Jpeg);
+        var image = Waiting();
         _server.UploadAnswer = RailSend.Rejected;
+        _server.ReportAnswer = _ => RailSend.Rejected;
 
         await Once();
 
         Assert.Empty(_spool.Pending(Device));
+        var kept = Path.Combine(_folder, "rejected", $"img-{image.RunId:N}.jpg");
+        Assert.Equal(Board.Jpeg, File.ReadAllBytes(kept));
+
+        var restarted = new RailSpool(_folder);
+
+        Assert.Equal(image, Assert.Single(restarted.Pending(Device)));
+        Assert.Equal(Board.Jpeg, restarted.Picture(image.RunId));
+    }
+
+    [Fact]
+    public async Task Picture_stays_on_disk_while_the_server_cannot_take_it()
+    {
+        var image = Waiting();
+        _server.UploadAnswer = RailSend.Unreachable;
+
+        for (var i = 0; i < 5; i++)
+        {
+            await Once();
+            _now += TimeSpan.FromMinutes(1);
+        }
+
+        Assert.Equal(5, _server.Uploads.Count);
+        Assert.Equal(image, Assert.Single(new RailSpool(_folder).Pending(Device)));
+    }
+
+    [Fact]
+    public async Task Picture_that_keeps_failing_does_not_block_the_next_one()
+    {
+        var first = Waiting();
+        File.SetLastWriteTimeUtc(
+            Path.Combine(_folder, $"img-{first.RunId:N}.json"), DateTime.UtcNow.AddMinutes(-5));
+        var second = Waiting();
+        _server.UploadAnswerFor = image => image.RunId == first.RunId ? RailSend.Unreachable : RailSend.Accepted;
+
+        await Once();
+        _now += TimeSpan.FromMinutes(1);
+        await Once();
+
+        Assert.Equal(first, Assert.Single(_spool.Pending(Device)));
+        Assert.Contains(second, _server.Uploads);
+    }
+
+    [Fact]
+    public async Task Kiosk_closed_while_sending_sends_the_same_picture_after_restart()
+    {
+        var job = _server.Job = Job();
+        _server.UploadAnswer = RailSend.Unreachable;
+        using var shutdown = new CancellationTokenSource();
+        _server.OnUpload = shutdown.Cancel;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => NewRunner(_spool).RunOnceAsync(Device, Url, shutdown.Token));
+
+        _server.OnUpload = null;
+        _server.UploadAnswer = RailSend.Accepted;
+        _server.Job = job with { Phase = "stopped" };
+        _server.Events.Clear();
+        _board.Log.Clear();
+        var restarted = new RailSpool(_folder);
+
+        await NewRunner(restarted).RunOnceAsync(Device, Url, default);
+
+        Assert.Equal(new[] { "upload" }, _server.Events);
+        Assert.DoesNotContain("capture", _board.Log);
+        Assert.Empty(restarted.Pending(Device));
+    }
+
+    [Fact]
+    public async Task Waiting_picture_is_sent_while_the_board_is_off()
+    {
+        var image = Waiting();
+        _board.Online = false;
+        _server.Job = Job();
+
+        await Once();
+
+        Assert.Equal(image, Assert.Single(_server.Uploads));
+        Assert.Equal(0, _server.Asked);
+        Assert.Empty(_spool.Pending(Device));
+    }
+
+    [Fact]
+    public async Task Open_run_picture_reports_the_stop_first_when_the_server_asks_for_it()
+    {
+        Waiting();
+        _board.Online = false;
+        var told = false;
+        _server.ReportAnswer = _ =>
+        {
+            told = true;
+            return RailSend.Accepted;
+        };
+        _server.UploadAnswerFor = _ => told ? RailSend.Accepted : RailSend.Rejected;
+
+        await Once();
+
+        Assert.Equal(new[] { "upload", "stopped", "upload" }, _server.Events);
+        Assert.Empty(_spool.Pending(Device));
+        Assert.False(Directory.Exists(Path.Combine(_folder, "rejected")));
+    }
+
+    [Fact]
+    public async Task Picture_is_still_sent_when_the_run_was_closed_before_the_stop_report()
+    {
+        var job = _server.Job = Job(phase: "received");
+        _spool.Save(new RailImage(Device, job.BoxId!.Value, job.RunId!.Value, 1m, 1m), Board.Jpeg);
+        _server.ReportAnswer = _ => RailSend.Rejected;
+
+        await Once();
+
+        Assert.Equal(new[] { "stopped", "upload" }, _server.Events);
+        Assert.Empty(_spool.Pending(Device));
+    }
+
+    [Fact]
+    public async Task Disk_that_cannot_take_the_picture_fails_the_attempt_without_uploading()
+    {
+        var job = _server.Job = Job();
+        Directory.CreateDirectory(Path.Combine(_folder, $"img-{job.RunId!.Value:N}.jpg.tmp"));
+
+        await Once();
+
+        Assert.Empty(_server.Uploads);
+        Assert.Equal("fail", _server.Reports[^1].Event);
+    }
+
+    [Fact]
+    public void Half_written_files_are_recovered_only_when_complete()
+    {
+        var good = new RailImage(Device, Guid.NewGuid(), Guid.NewGuid(), 1m, 2m);
+        var broken = new RailImage(Device, Guid.NewGuid(), Guid.NewGuid(), 1m, 2m);
+        _spool.Save(good, Board.Jpeg);
+        _spool.Save(broken, Board.Jpeg);
+        // Giả lập tắt ngang: chưa kịp đổi tên tệp tạm.
+        foreach (var run in new[] { good.RunId, broken.RunId })
+        foreach (var extension in new[] { "jpg", "json" })
+        {
+            var path = Path.Combine(_folder, $"img-{run:N}.{extension}");
+            File.Move(path, path + ".tmp");
+        }
+        File.WriteAllBytes(Path.Combine(_folder, $"img-{broken.RunId:N}.jpg.tmp"), [0xFF, 0xD8, 0xFF, 1]);
+        File.WriteAllBytes(Path.Combine(_folder, $"img-{broken.RunId:N}.json.tmp"), "{\"dev"u8.ToArray());
+
+        var restarted = new RailSpool(_folder);
+
+        Assert.Equal(good, Assert.Single(restarted.Pending(Device)));
+        Assert.Equal(Board.Jpeg, restarted.Picture(good.RunId));
+        Assert.Null(restarted.Picture(broken.RunId));
+    }
+
+    [Fact]
+    public void Many_waiting_pictures_are_all_kept()
+    {
+        for (var i = 0; i < 520; i++)
+            Waiting();
+
+        Assert.Equal(520, _spool.Pending(Device).Count);
+    }
+
+    [Fact]
+    public void Worker_flushes_devices_that_have_waiting_data_but_no_live_board()
+    {
+        Waiting();
+        _spool.KeepReport(new RailReport("Rail-Other", "lost"));
+        var worker = new RailWorker(new TelemetryService(), new ControllerRegistry(), _runner, _spool,
+            Options.Create(new RailOptions()), NullLogger<RailWorker>.Instance);
+
+        Assert.Equal(new[] { "Rail-Other", Device }, worker.Waiting([]).Order(StringComparer.Ordinal));
+        Assert.Equal(new[] { "Rail-Other" }, worker.Waiting([(Device, Url)]));
+    }
+
+    private RailImage Waiting()
+    {
+        var image = new RailImage(Device, Guid.NewGuid(), Guid.NewGuid(), 1m, 1m);
+        _spool.Save(image, Board.Jpeg);
+        return image;
     }
 
     [Fact]
@@ -317,7 +498,7 @@ public sealed class RailTests : IDisposable
         {
             Controllers = new() { ["Rail-Fixed"] = "192.168.1.77", ["Rail-Blocked"] = "192.168.1.78" }
         };
-        var worker = new RailWorker(telemetry, registry, _runner, Options.Create(options),
+        var worker = new RailWorker(telemetry, registry, _runner, _spool, Options.Create(options),
             NullLogger<RailWorker>.Instance);
 
         var boards = worker.Boards(DateTime.UtcNow).OrderBy(b => b.Device).ToList();
@@ -431,6 +612,9 @@ public sealed class RailTests : IDisposable
         public bool StayReachableForJobs;
         public int DownForSends;
         public RailSend UploadAnswer = RailSend.Accepted;
+        public Func<RailImage, RailSend>? UploadAnswerFor;
+        public Func<RailReport, RailSend>? ReportAnswer;
+        public Action? OnUpload;
         public Action<int>? OnAsk;
         public List<string> Events { get; } = [];
         public List<RailReport> Reports { get; } = [];
@@ -461,7 +645,7 @@ public sealed class RailTests : IDisposable
                 return Task.FromResult(RailSend.Unreachable);
             Events.Add(report.Event);
             Reports.Add(report);
-            return Task.FromResult(RailSend.Accepted);
+            return Task.FromResult(ReportAnswer?.Invoke(report) ?? RailSend.Accepted);
         }
 
         public Task<RailSend> UploadAsync(RailImage image, byte[] jpeg, CancellationToken ct)
@@ -470,7 +654,8 @@ public sealed class RailTests : IDisposable
                 return Task.FromResult(RailSend.Unreachable);
             Events.Add("upload");
             Uploads.Add(image);
-            return Task.FromResult(UploadAnswer);
+            OnUpload?.Invoke();
+            return Task.FromResult(UploadAnswerFor?.Invoke(image) ?? UploadAnswer);
         }
     }
 

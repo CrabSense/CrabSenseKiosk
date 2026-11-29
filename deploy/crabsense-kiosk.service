@@ -9,6 +9,9 @@ ExecStart=/opt/crabsense-kiosk/current/CrabSenseKiosk
 EnvironmentFile=-/etc/crabsense-kiosk.env
 Environment=ASPNETCORE_URLS=http://0.0.0.0:8090
 Environment=ASPNETCORE_ENVIRONMENT=Production
+# 2026-11-29 23:00 (+07): ảnh khung ray chờ gửi để ngoài thư mục bản cài, cập nhật kiosk không làm mất.
+StateDirectory=crabsense-kiosk
+Environment=Rail__SpoolDirectory=/var/lib/crabsense-kiosk/rail-spool
 Restart=on-failure
 RestartSec=3
 User=korokoro

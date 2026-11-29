@@ -65,8 +65,12 @@ public sealed class RailRunner
     {
         var state = await _board.StatusAsync(url, ct);
         // Mạch chưa trả lời thì không nhận việc, để máy chủ hiện khung ray mất kết nối.
+        // 2026-11-29 23:00 (+07): ảnh và báo cáo đang chờ vẫn được gửi.
         if (state is null)
+        {
+            await FlushAsync(deviceCode, ct);
             return;
+        }
 
         // BR-86: đã mất liên lạc giữa chừng thì phải báo xong rồi mới nhận việc mới.
         if (_spool.KeptReport(deviceCode) is { } kept)
@@ -111,6 +115,24 @@ public sealed class RailRunner
                 await FinishAsync(run, "fail", null, $"Kiosk không hiểu việc \"{job.Kind}\".", ct);
                 break;
         }
+    }
+
+    // 2026-11-29 23:00 (+07): gửi phần đang chờ trên đĩa mà không cần mạch, ví dụ kiosk vừa khởi động
+    // lại trong lúc mạch còn tắt. Không hỏi việc ở đây.
+    public async Task FlushAsync(string deviceCode, CancellationToken ct)
+    {
+        if (Paused(deviceCode))
+            return;
+        if (_spool.KeptReport(deviceCode) is { } kept)
+        {
+            if (await _backend.ReportAsync(kept, ct) == RailSend.Unreachable)
+            {
+                _resendAfter[deviceCode] = _now() + ResendPause;
+                return;
+            }
+            _spool.ForgetReport(deviceCode);
+        }
+        await ResendPicturesAsync(deviceCode, null, ct);
     }
 
     private async Task HomeAsync(Run run, CancellationToken ct)
@@ -211,7 +233,18 @@ public sealed class RailRunner
         }
 
         var image = new RailImage(run.Device, box, runId, at.X, at.Z);
-        _spool.Save(image, jpeg);
+        // 2026-11-29 23:00 (+07): chỉ gửi sau khi ảnh đã nằm trên đĩa. Không ghi được thì báo lượt lỗi.
+        try
+        {
+            _spool.Save(image, jpeg);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogError(ex, "Khung ray {Device}: không ghi được ảnh xuống đĩa", run.Device);
+            await FinishAsync(
+                run, "fail", at, "Kiosk không ghi được ảnh xuống đĩa (hết chỗ hoặc thiếu quyền).", ct);
+            return;
+        }
         await DeliverAsync(run, image, jpeg, !stopped, ct);
     }
 
@@ -223,19 +256,24 @@ public sealed class RailRunner
             var result = RailSend.Accepted;
             if (tellStopped)
             {
-                result = await _backend.ReportAsync(
-                    new RailReport(run.Device, "stopped", image.BoxId, image.RunId, image.X, image.Z), ct);
-                tellStopped = result != RailSend.Accepted;
+                result = await _backend.ReportAsync(Stopped(image), ct);
+                tellStopped = result == RailSend.Unreachable;
             }
-            if (result == RailSend.Accepted)
-                result = await _backend.UploadAsync(image, jpeg, ct);
+            // 2026-11-29 23:00 (+07): "stopped" bị từ chối (lượt đã đóng) vẫn gửi ảnh, vì máy chủ nhận
+            // ảnh bù. Chỉ xóa ảnh khi máy chủ đã nhận; bị từ chối thì giữ lại.
             if (result != RailSend.Unreachable)
+                result = await _backend.UploadAsync(image, jpeg, ct);
+            if (result == RailSend.Accepted)
             {
                 _spool.Remove(image.RunId);
-                if (result == RailSend.Accepted)
-                    _logger.LogInformation(
-                        "Khung ray {Device}: đã gửi ảnh hộp {Box} ({Bytes} byte)",
-                        run.Device, run.Job.BoxCode, jpeg.Length);
+                _logger.LogInformation(
+                    "Khung ray {Device}: đã gửi ảnh hộp {Box} ({Bytes} byte)",
+                    run.Device, run.Job.BoxCode, jpeg.Length);
+                return;
+            }
+            if (result == RailSend.Rejected)
+            {
+                _spool.SetAside(image.RunId);
                 return;
             }
             if (ServerGone(run))
@@ -364,7 +402,7 @@ public sealed class RailRunner
 
     private async Task ResendPicturesAsync(string deviceCode, Guid? currentRun, CancellationToken ct)
     {
-        if (_resendAfter.TryGetValue(deviceCode, out var after) && _now() < after)
+        if (Paused(deviceCode))
             return;
         foreach (var image in _spool.Pending(deviceCode))
         {
@@ -372,15 +410,38 @@ public sealed class RailRunner
             if (image.RunId == currentRun)
                 continue;
             var picture = _spool.Picture(image.RunId);
-            var result = picture is null ? RailSend.Rejected : await _backend.UploadAsync(image, picture, ct);
-            if (result == RailSend.Unreachable)
+            var result = picture is null ? RailSend.Rejected : await SendKeptAsync(image, picture, ct);
+            switch (result)
             {
-                _resendAfter[deviceCode] = _now() + ResendPause;
-                return;
+                case RailSend.Accepted:
+                    _spool.Remove(image.RunId);
+                    break;
+                case RailSend.Rejected:
+                    _spool.SetAside(image.RunId);
+                    break;
+                default:
+                    _spool.Postpone(image.RunId);
+                    _resendAfter[deviceCode] = _now() + ResendPause;
+                    return;
             }
-            _spool.Remove(image.RunId);
         }
     }
+
+    private async Task<RailSend> SendKeptAsync(RailImage image, byte[] picture, CancellationToken ct)
+    {
+        var result = await _backend.UploadAsync(image, picture, ct);
+        if (result != RailSend.Rejected)
+            return result;
+        // Lượt còn mở nhưng máy chủ chưa biết khung đã dừng: báo "stopped" rồi gửi lại.
+        var told = await _backend.ReportAsync(Stopped(image), ct);
+        return told == RailSend.Accepted ? await _backend.UploadAsync(image, picture, ct) : told;
+    }
+
+    private bool Paused(string deviceCode)
+        => _resendAfter.TryGetValue(deviceCode, out var after) && _now() < after;
+
+    private static RailReport Stopped(RailImage image)
+        => new(image.DeviceCode, "stopped", image.BoxId, image.RunId, image.X, image.Z);
 
     private Task StopAsync(string url, CancellationToken ct)
         => _board.SendAsync(url, new BoardCommand("stop"), ct);

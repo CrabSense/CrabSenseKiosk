@@ -12,6 +12,7 @@ public sealed class RailWorker : BackgroundService
     private readonly ITelemetryService _telemetry;
     private readonly IControllerRegistry _controllers;
     private readonly RailRunner _runner;
+    private readonly RailSpool _spool;
     private readonly RailOptions _options;
     private readonly ILogger<RailWorker> _logger;
     private readonly Dictionary<string, Task> _running = new(StringComparer.OrdinalIgnoreCase);
@@ -20,12 +21,14 @@ public sealed class RailWorker : BackgroundService
         ITelemetryService telemetry,
         IControllerRegistry controllers,
         RailRunner runner,
+        RailSpool spool,
         IOptions<RailOptions> options,
         ILogger<RailWorker> logger)
     {
         _telemetry = telemetry;
         _controllers = controllers;
         _runner = runner;
+        _spool = spool;
         _options = options.Value;
         _logger = logger;
     }
@@ -38,12 +41,13 @@ public sealed class RailWorker : BackgroundService
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                foreach (var (device, url) in Boards(DateTime.UtcNow))
-                {
-                    if (_running.TryGetValue(device, out var task) && !task.IsCompleted)
-                        continue;
-                    _running[device] = RunAsync(device, url, stoppingToken);
-                }
+                var boards = Boards(DateTime.UtcNow);
+                foreach (var (device, url) in boards)
+                    Start(device, ct => _runner.RunOnceAsync(device, url, ct), stoppingToken);
+                // 2026-11-29 23:00 (+07): mạch đang tắt hoặc chưa đăng ký lại sau khi kiosk khởi động
+                // lại thì ảnh chờ của nó vẫn được gửi.
+                foreach (var device in Waiting(boards))
+                    Start(device, ct => _runner.FlushAsync(device, ct), stoppingToken);
                 await Task.Delay(Math.Max(200, _options.PollMilliseconds), stoppingToken);
             }
         }
@@ -53,12 +57,27 @@ public sealed class RailWorker : BackgroundService
         }
     }
 
-    private async Task RunAsync(string device, string url, CancellationToken ct)
+    /// <summary>Thiết bị còn dữ liệu chờ gửi nhưng không có mạch nào đang sống.</summary>
+    internal IReadOnlyList<string> Waiting(IReadOnlyList<(string Device, string Url)> boards)
+    {
+        var live = boards.Select(board => board.Device).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return _spool.Devices().Where(device => !live.Contains(device)).ToList();
+    }
+
+    // Mỗi thiết bị chỉ chạy một việc tại một thời điểm.
+    private void Start(string device, Func<CancellationToken, Task> work, CancellationToken ct)
+    {
+        if (_running.TryGetValue(device, out var task) && !task.IsCompleted)
+            return;
+        _running[device] = RunAsync(device, work, ct);
+    }
+
+    private async Task RunAsync(string device, Func<CancellationToken, Task> work, CancellationToken ct)
     {
         await Task.Yield();
         try
         {
-            await _runner.RunOnceAsync(device, url, ct);
+            await work(ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
