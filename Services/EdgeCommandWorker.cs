@@ -143,7 +143,9 @@ public sealed class EdgeCommandWorker : BackgroundService
             pending.Sum(item => item.Snapshot.Readings.Count));
 
         var measurements = pending
-            .SelectMany(item => item.Snapshot.Readings.Select(reading => new
+            .SelectMany(item => item.Snapshot.Readings
+            .Where(reading => !string.Equals(reading.Unit, "run", StringComparison.OrdinalIgnoreCase))
+            .Select(reading => new
             {
                 deviceCode = item.Snapshot.DeviceCode,
                 sensorCode = string.IsNullOrWhiteSpace(reading.SensorCode)
@@ -161,6 +163,12 @@ public sealed class EdgeCommandWorker : BackgroundService
             .Where(m => m.sensorCode is "meter_min" or "meter_c")
             .ToList();
         var main = measurements.Except(extras).ToList();
+        if (main.Count == 0 && extras.Count == 0)
+        {
+            foreach (var item in pending)
+                await _outbox.RemoveAsync(item.Id, ct);
+            return;
+        }
         var client = _httpClients.CreateClient();
 
         using var response = await PostTelemetryAsync(
@@ -196,7 +204,9 @@ public sealed class EdgeCommandWorker : BackgroundService
         HttpClient client,
         CancellationToken ct)
     {
-        var measurements = snapshot.Readings.Select(reading => new
+        var measurements = snapshot.Readings
+            .Where(reading => !string.Equals(reading.Unit, "run", StringComparison.OrdinalIgnoreCase))
+            .Select(reading => new
         {
             deviceCode = snapshot.DeviceCode,
             sensorCode = string.IsNullOrWhiteSpace(reading.SensorCode)
@@ -215,6 +225,8 @@ public sealed class EdgeCommandWorker : BackgroundService
             .Where(m => m.sensorCode is "meter_min" or "meter_c")
             .ToList();
         var main = measurements.Except(extras).ToList();
+        if (main.Count == 0 && extras.Count == 0)
+            return true;
 
         using var response = await PostTelemetryAsync(
             client, $"{backend}/api/iot/sensor-data/batch", new { measurements = main }, ct);
