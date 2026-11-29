@@ -372,11 +372,16 @@ public sealed class RailRunner
 
     private static bool SameJob(RailJob job, RailJob? other)
         => other is not null && other.Kind == job.Kind && other.BoxId == job.BoxId
-           && other.RunId == job.RunId && other.Attempts == job.Attempts;
+           && other.RunId == job.RunId && other.Attempts == job.Attempts
+           && other.IssuedAt == job.IssuedAt;
 
     /// <summary>Mạch bỏ qua lệnh trùng mã, nên hỏi lại cùng một việc không làm khung chạy thêm.</summary>
+    // 2026-11-29 20:57 (+07): việc về gốc và chạy tay không có mã lượt chụp, dùng mốc phát việc để mạch
+    // không coi lệnh mới là lệnh cũ. Mã phải ngắn hơn 48 ký tự.
     internal static string CommandId(RailJob job)
-        => $"k-{(job.RunId ?? job.BoxId ?? job.RailId):N}-{job.Attempts}";
+        => job.Kind is "home" or "manual" && job.IssuedAt is long issued
+            ? $"k-{issued:x}-{job.Attempts}"
+            : $"k-{(job.RunId ?? job.BoxId ?? job.RailId):N}-{job.Attempts}";
 
     internal static string Explain(string? error) => error switch
     {

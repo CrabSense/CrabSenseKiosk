@@ -49,7 +49,9 @@ public sealed record RailJob(
     decimal MaxX,
     decimal MaxZ,
     string? BoxCode,
-    bool Homed);
+    bool Homed,
+    // 2026-11-29 20:57 (+07): mốc phát việc do máy chủ gửi.
+    long? IssuedAt = null);
 
 public sealed record RailReport(
     string DeviceCode,

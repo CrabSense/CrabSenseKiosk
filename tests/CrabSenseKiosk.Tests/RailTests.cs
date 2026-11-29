@@ -62,6 +62,18 @@ public sealed class RailTests : IDisposable
         Assert.Empty(_spool.Pending(Device));
     }
 
+    // 2026-11-29 20:57 (+07): hai lần chạy tay phải ra hai mã lệnh khác nhau.
+    [Fact]
+    public void Manual_jobs_issued_apart_get_different_command_ids()
+    {
+        var first = Job("manual") with { RunId = null, IssuedAt = 1_795_960_000_000 };
+        var second = first with { IssuedAt = 1_795_960_005_000 };
+
+        Assert.Equal(RailRunner.CommandId(first), RailRunner.CommandId(first with { }));
+        Assert.NotEqual(RailRunner.CommandId(first), RailRunner.CommandId(second));
+        Assert.True(RailRunner.CommandId(second).Length < 48);
+    }
+
     [Fact]
     public async Task Stopped_job_captures_without_reporting_stop_again()
     {
