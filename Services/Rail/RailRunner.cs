@@ -307,8 +307,25 @@ public sealed class RailRunner
             {
                 _logger.LogInformation("Khung ray {Device}: máy chủ đã hủy hoặc đổi việc, dừng khung.", run.Device);
                 await StopAsync(run.Url, ct);
+                await TellPositionAsync(run, ct);
                 return new Motion(null, true, null, false);
             }
+        }
+    }
+
+    // 2026-11-29 21:14 (+07): sau khi hủy, chờ khung đứng rồi báo vị trí để máy chủ không giữ vị trí cũ.
+    private async Task TellPositionAsync(Run run, CancellationToken ct)
+    {
+        for (var i = 0; i < 20; i++)
+        {
+            await _wait(TimeSpan.FromMilliseconds(Math.Max(50, _options.BoardPollMilliseconds)), ct);
+            var state = await _board.StatusAsync(run.Url, ct);
+            if (state is null || state.Moving)
+                continue;
+            if (state.Homed)
+                await _backend.ReportAsync(
+                    new RailReport(run.Device, "position", X: state.X, Z: state.Z), ct);
+            return;
         }
     }
 

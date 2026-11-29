@@ -167,7 +167,8 @@ public sealed class RailTests : IDisposable
     }
 
     [Fact]
-    public async Task Cancelled_job_stops_the_board_and_reports_nothing()
+    // 2026-11-29 21:14 (+07): hủy việc thì chỉ báo vị trí khung đã dừng.
+    public async Task Cancelled_job_stops_the_board_and_reports_only_the_position()
     {
         _server.Job = Job();
         _board.MovingFor = 100;
@@ -180,7 +181,7 @@ public sealed class RailTests : IDisposable
         await Once();
 
         Assert.Contains("stop", _board.Log);
-        Assert.Empty(_server.Reports);
+        Assert.Equal("position", Assert.Single(_server.Reports).Event);
         Assert.Empty(_server.Uploads);
     }
 
@@ -506,6 +507,8 @@ public sealed class RailTests : IDisposable
         public Task<BoardReply> SendAsync(string baseUrl, BoardCommand command, CancellationToken ct)
         {
             Log.Add(command.Command == "lamp" ? $"lamp{command.On}" : command.Command);
+            if (command.Command == "stop")
+                _left = 0;
             if (command.Command is "lamp" or "stop")
                 return Task.FromResult(new BoardReply(true, true, null));
             Commands.Add(command);
