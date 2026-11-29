@@ -78,3 +78,6 @@ kiosk-secret.txt
 kiosk-identity.txt
 
 tools/__pycache__/
+
+# Local water bench evidence and operator configuration
+water-bench-spool/

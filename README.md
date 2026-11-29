@@ -137,3 +137,12 @@ CrabSenseIot (ESP32/sensors)
 | [CrabSenseBE](https://github.com/CrabSense/CrabSenseBE) | Nhận HDF5 + API nghiệp vụ (gồm payment/invoice) |
 | [CrabSenseFE](https://github.com/CrabSense/CrabSenseFE) | UI bán hàng / hóa đơn / giám sát |
 | [CrabSenseApp](https://github.com/CrabSense/CrabSenseApp) | Mobile hiện trường |
+
+## Water quality V2 UART integration
+Opt-in separate WaterBench worker and local supervised API, bounded evidence spool and JPEG verification. See [P2.1 water bench](docs/water-bench-p2.1.md). No cloud upload or unattended operation.
+
+P2.1.1: [Supervised daily water analysis schedule](docs/water-bench-schedule.md), Vietnam UTC+7, persistent due slots and no automatic replay. Operator approval required before UART dispatch.
+
+P2.1.2: [Boot-scoped UART ACK and clock observations](docs/water-bench-gateway.md). Pair with hardware gateway firmware.
+
+P2.2.2: optional backend-owned schedule sync, see [schedule documentation](docs/water-bench-schedule.md).

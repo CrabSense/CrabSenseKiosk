@@ -1,6 +1,7 @@
 using CrabSenseKiosk.Data;
 using CrabSenseKiosk.Middleware;
 using CrabSenseKiosk.Services;
+using CrabSenseKiosk.Services.WaterBench;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi.Models;
 using Serilog;
@@ -25,6 +26,9 @@ try
     builder.Services.AddControllers();
     builder.Services.AddEndpointsApiExplorer();
     builder.Services.AddHttpClient();
+    // Do not forward a device credential through an HTTP redirect.
+    builder.Services.AddHttpClient("controller-inventory")
+        .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
     builder.Services.Configure<EdgeGatewayOptions>(
         builder.Configuration.GetSection(EdgeGatewayOptions.SectionName));
     var kioskSecretFile = Path.Combine(builder.Environment.ContentRootPath, "kiosk-secret.txt");
@@ -79,7 +83,48 @@ try
     builder.Services.AddSingleton<UpsTelemetryService>();
     builder.Services.AddSingleton<TelemetryOutbox>();
     builder.Services.AddSingleton<IControllerRegistry, ControllerRegistry>();
+    builder.Services.AddSingleton<ControllerEndpointRegistry>();
     builder.Services.AddHostedService<EdgeCommandWorker>();
+    builder.Services.AddSingleton<KioskMonitoringMetrics>();
+    builder.Services.AddHostedService<EdgeV2Worker>();
+    builder.Services.AddHttpClient("kiosk-heartbeat").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+    builder.Services.AddHostedService<KioskHeartbeatWorker>();
+    builder.Services.AddHttpClient("camera-recording").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+    builder.Services.AddHostedService<CameraRecordingWorker>();
+
+    builder.Services.Configure<WaterBenchOptions>(builder.Configuration.GetSection(WaterBenchOptions.SectionName));
+    builder.Services.AddSingleton<WaterBenchSession>(sp =>
+    {
+        var options = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<WaterBenchOptions>>().Value;
+        return new WaterBenchSession(options,new EvidenceSpool(
+            Path.Combine(builder.Environment.ContentRootPath,options.EvidenceDirectory),options.MaxSpoolBytes,options.MaxSpoolFiles));
+    });
+    builder.Services.AddSingleton<BenchSchedule>(sp =>
+    {
+        var options=sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<WaterBenchOptions>>().Value;
+        return new BenchSchedule(options,sp.GetRequiredService<WaterBenchSession>(),
+            Path.Combine(builder.Environment.ContentRootPath,options.EvidenceDirectory,"schedule"),DateTimeOffset.UtcNow);
+    });
+    if (builder.Configuration.GetValue<bool>("WaterBench:Enabled"))
+    {
+        builder.Services.AddHostedService<WaterBenchWorker>();
+        builder.Services.AddHostedService<BenchScheduleWorker>();
+        if(builder.Configuration.GetValue<bool>("WaterBench:EnableBatchSync"))
+        {
+            builder.Services.AddHttpClient("water-bench-batch-sync",c=>
+            {
+                // Per-request deadlines are enforced by the sync worker (8s event / 60s media).
+                c.Timeout=TimeSpan.FromSeconds(65);
+                c.MaxResponseContentBufferSize=16384;
+            }).ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false});
+            builder.Services.AddHostedService<BackendBenchBatchSyncWorker>();
+        }
+        if(builder.Configuration.GetValue<bool>("WaterBench:UseBackendSchedule"))
+        {
+            builder.Services.AddHttpClient("water-bench-config").ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler{AllowAutoRedirect=false});
+            builder.Services.AddHostedService<BackendBenchConfigurationWorker>();
+        }
+    }
 
     var app = builder.Build();
 
