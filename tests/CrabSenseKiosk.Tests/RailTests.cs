@@ -57,7 +57,7 @@ public sealed class RailTests : IDisposable
 
         Assert.Equal(new[] { "stopped", "upload" }, _server.Events);
         var move = _board.Commands.First(c => c.Command == "move");
-        Assert.Equal((120.5m, 40m, 800m, 600m, 80), (move.X, move.Z, move.MaxX, move.MaxZ, move.Speed));
+        Assert.Equal((120.5m, 40m, 800m, 600m, 80), (move.X, move.Z, move.MaxX, move.MaxZ, move.Percent));
         Assert.Equal($"k-{job.RunId:N}-0", move.Id);
         Assert.Equal(new[] { "move", "lamp1", "capture", "lamp0" }, _board.Log);
         var upload = Assert.Single(_server.Uploads);
@@ -200,6 +200,106 @@ public sealed class RailTests : IDisposable
         await Once();
 
         Assert.Equal(new[] { "unhomed", "unhomed" }, _server.Events);
+    }
+
+    // 2026-11-30 22:56 (+07): chế độ chỉnh tay (nhả, khóa động cơ) và tốc độ theo phần trăm.
+    [Fact]
+    public async Task Release_job_releases_the_motors_and_reports_released_once()
+    {
+        _server.Job = Job("release") with { BoxId = null, RunId = null };
+
+        await Once();
+        _server.Job = null;
+        await Once();
+        await Once();
+
+        var command = Assert.Single(_board.Commands);
+        Assert.Equal(("manual", (int?)1), (command.Command, command.On));
+        Assert.Equal(new[] { "released", "unhomed" }, _server.Events);
+    }
+
+    [Fact]
+    public async Task Hold_job_locks_the_motors_and_reports_locked_once()
+    {
+        _board.State = new BoardRail("idle", false, 0, 0, null, null, null, true, Manual: true);
+        await Once();
+        _server.Job = Job("hold") with { BoxId = null, RunId = null };
+
+        await Once();
+        _server.Job = null;
+        await Once();
+
+        var command = Assert.Single(_board.Commands);
+        Assert.Equal(("manual", (int?)0), (command.Command, command.On));
+        Assert.Equal(new[] { "released", "unhomed", "locked" }, _server.Events);
+    }
+
+    [Fact]
+    public async Task Hand_mode_changed_on_the_board_is_told_to_the_server()
+    {
+        await Once();
+        _board.State = _board.State with { Manual = true, Homed = false };
+        await Once();
+        await Once();
+        _board.State = _board.State with { Manual = false };
+        await Once();
+        await Once();
+
+        Assert.Equal(new[] { "released", "unhomed", "locked" }, _server.Events);
+        Assert.Empty(_board.Commands);
+    }
+
+    [Fact]
+    public async Task Refused_release_fails_with_a_reason()
+    {
+        _server.Job = Job("release") with { BoxId = null, RunId = null };
+        _board.Refuse = "bad_request";
+
+        await Once();
+
+        var report = Assert.Single(_server.Reports);
+        Assert.Equal("fail", report.Event);
+        Assert.False(string.IsNullOrWhiteSpace(report.Reason));
+    }
+
+    [Fact]
+    public async Task Slow_speed_is_given_more_time_to_arrive()
+    {
+        _server.Job = Job() with { SpeedPercent = 1 };
+        _board.MovingFor = 1000;
+
+        await Once();
+
+        Assert.Equal(new[] { "stopped", "upload" }, _server.Events);
+    }
+
+    // 2026-11-30 23:02 (+07): hình xem trực tiếp.
+    [Fact]
+    public async Task Idle_rail_sends_a_picture_only_while_someone_is_watching()
+    {
+        await Once();
+        Assert.Empty(_server.Previews);
+        _server.Preview = true;
+        await Once();
+
+        Assert.Equal(Board.Jpeg, Assert.Single(_server.Previews));
+        Assert.Empty(_server.Events);
+        Assert.Empty(_server.Uploads);
+        Assert.Empty(_spool.Pending(Device));
+        Assert.DoesNotContain("lamp1", _board.Log);
+    }
+
+    [Fact]
+    public async Task No_preview_picture_while_a_job_runs_or_without_a_camera()
+    {
+        _server.Preview = true;
+        _board.State = _board.State with { Camera = false };
+        await Once();
+        _board.State = _board.State with { Camera = true };
+        _server.Job = Job("manual");
+        await Once();
+
+        Assert.Empty(_server.Previews);
     }
 
     [Fact]
@@ -664,7 +764,7 @@ public sealed class RailTests : IDisposable
         var handler = new Handler(async request =>
         {
             if (request.Method == HttpMethod.Get)
-                return Reply($$$"""{"success":true,"data":{"railId":"{{{Guid.NewGuid()}}}","kind":"home","runId":"{{{runId}}}","attempts":0,"speedMmPerSec":50,"maxX":800,"maxZ":600,"homed":false}}""");
+                return Reply($$$"""{"success":true,"data":{"railId":"{{{Guid.NewGuid()}}}","kind":"home","runId":"{{{runId}}}","attempts":0,"speedPercent":50,"maxX":800,"maxZ":600,"homed":false}}""");
             using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
             Assert.Equal("homed", json.RootElement.GetProperty("event").GetString());
             Assert.Equal(Device, json.RootElement.GetProperty("deviceCode").GetString());
@@ -676,7 +776,7 @@ public sealed class RailTests : IDisposable
 
         var answer = await client.GetJobAsync(Device, default);
         Assert.True(answer.Reached);
-        Assert.Equal((runId, "home", 50), (answer.Job!.RunId!.Value, answer.Job.Kind, answer.Job.SpeedMmPerSec));
+        Assert.Equal((runId, "home", 50), (answer.Job!.RunId!.Value, answer.Job.Kind, answer.Job.SpeedPercent));
         Assert.Equal(RailSend.Accepted, await client.ReportAsync(new RailReport(Device, "homed"), default));
     }
 
@@ -746,7 +846,16 @@ public sealed class RailTests : IDisposable
             OnAsk?.Invoke(Asked);
             return Task.FromResult(Down && !StayReachableForJobs
                 ? new RailJobAnswer(false, null)
-                : new RailJobAnswer(true, Job));
+                : new RailJobAnswer(true, Job, Preview));
+        }
+
+        public bool Preview;
+        public List<byte[]> Previews { get; } = [];
+
+        public Task<RailSend> PreviewAsync(string deviceCode, byte[] jpeg, CancellationToken ct)
+        {
+            Previews.Add(jpeg);
+            return Task.FromResult(RailSend.Accepted);
         }
 
         private bool Blocked()
@@ -827,6 +936,12 @@ public sealed class RailTests : IDisposable
             Commands.Add(command);
             if (Refuse is not null)
                 return Task.FromResult(new BoardReply(true, false, Refuse));
+            if (command.Command == "manual")
+            {
+                var release = command.On == 1;
+                State = State with { Manual = release, Homed = !release && State.Homed };
+                return Task.FromResult(new BoardReply(true, true, null));
+            }
             if (command.Command == "setzero")
             {
                 State = new BoardRail("idle", true, 0, 0, "setzero", "", null, true);

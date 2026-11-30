@@ -42,7 +42,7 @@ public sealed class RailBackendClient : IRailBackend
                 return new RailJobAnswer(false, null);
             }
             var body = await response.Content.ReadFromJsonAsync<Envelope<RailJob>>(cancellationToken: ct);
-            return new RailJobAnswer(true, body?.Data);
+            return new RailJobAnswer(true, body?.Data, response.Headers.Contains("X-Rail-Preview"));
         }
         catch (Exception ex) when (Transient(ex, ct))
         {
@@ -81,6 +81,25 @@ public sealed class RailBackendClient : IRailBackend
             },
             "gửi ảnh",
             TimeSpan.FromSeconds(60),
+            ct);
+
+    // 2026-11-30 23:02 (+07): gửi hình camera đang thấy cho người đang xem trên web.
+    public Task<RailSend> PreviewAsync(string deviceCode, byte[] jpeg, CancellationToken ct)
+        => PostAsync(
+            "/api/rails/jobs/preview",
+            () =>
+            {
+                var form = new MultipartFormDataContent
+                {
+                    { new StringContent(deviceCode), "deviceCode" }
+                };
+                var file = new ByteArrayContent(jpeg);
+                file.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+                form.Add(file, "file", "preview.jpg");
+                return form;
+            },
+            "gửi hình xem trực tiếp",
+            TimeSpan.FromSeconds(15),
             ct);
 
     private async Task<RailSend> PostAsync(

@@ -43,7 +43,8 @@ public sealed record RailJob(
     Guid? RunId,
     int Attempts,
     int Retries,
-    int SpeedMmPerSec,
+    // 2026-11-30 22:54 (+07): phần trăm tốc độ tối đa của từng trục (1..100).
+    int SpeedPercent,
     int SettleMs,
     bool UseIrLamp,
     decimal MaxX,
@@ -77,7 +78,8 @@ public enum RailSend
     Unreachable
 }
 
-public sealed record RailJobAnswer(bool Reached, RailJob? Job);
+// 2026-11-30 23:02 (+07): Preview = có người đang xem camera của khung trên web, cần gửi hình.
+public sealed record RailJobAnswer(bool Reached, RailJob? Job, bool Preview = false);
 
 /// <summary>Trạng thái chuyển động do mạch trả về trong GET /api/status.</summary>
 public sealed record BoardRail(
@@ -88,7 +90,9 @@ public sealed record BoardRail(
     string? LastId,
     string? Result,
     string? Error,
-    bool Camera)
+    bool Camera,
+    // 2026-11-30 22:54 (+07): mạch đang chỉnh tay (động cơ nhả lực). Mạch bản cũ không gửi thì là false.
+    bool Manual = false)
 {
     public bool Moving => string.Equals(State, "moving", StringComparison.OrdinalIgnoreCase);
 }
@@ -103,7 +107,7 @@ public sealed record BoardCommand(
     decimal? Z = null,
     string? Axis = null,
     decimal? Distance = null,
-    int? Speed = null,
+    int? Percent = null,
     decimal? MaxX = null,
     decimal? MaxZ = null,
     int? On = null);
@@ -113,6 +117,8 @@ public interface IRailBackend
     Task<RailJobAnswer> GetJobAsync(string deviceCode, CancellationToken ct);
     Task<RailSend> ReportAsync(RailReport report, CancellationToken ct);
     Task<RailSend> UploadAsync(RailImage image, byte[] jpeg, CancellationToken ct);
+    /// <summary>Hình xem trực tiếp. Mất cũng không sao: không lưu, không gửi lại.</summary>
+    Task<RailSend> PreviewAsync(string deviceCode, byte[] jpeg, CancellationToken ct);
 }
 
 public interface IRailBoard

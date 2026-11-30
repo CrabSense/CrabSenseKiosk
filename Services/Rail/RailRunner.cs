@@ -26,6 +26,7 @@ public sealed class RailRunner
     private readonly ConcurrentDictionary<string, Outage> _outages = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, bool> _mustForget = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, bool> _toldUnhomed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _toldManual = new(StringComparer.OrdinalIgnoreCase);
 
     public RailRunner(
         IRailBackend backend,
@@ -106,6 +107,19 @@ public sealed class RailRunner
             _resendAfter.TryRemove(deviceCode, out _);
         }
 
+        // 2026-11-30 22:54 (+07): mạch vào hoặc rời chế độ chỉnh tay (lệnh web, lệnh qua cáp, khởi động lại) thì báo máy chủ.
+        if (state.Manual != _toldManual.ContainsKey(deviceCode))
+        {
+            var evt = state.Manual ? "released" : "locked";
+            var told = await _backend.ReportAsync(new RailReport(deviceCode, evt), ct);
+            if (told == RailSend.Unreachable)
+            {
+                Broken(deviceCode);
+                return;
+            }
+            NoteMode(deviceCode, state.Manual);
+        }
+
         // 2026-11-30 17:06 (+07): mạch mất gốc (mất điện, mất Wi-Fi, bị bắt bỏ gốc) thì báo máy chủ một lần.
         if (state.Homed)
             _toldUnhomed.TryRemove(deviceCode, out _);
@@ -136,6 +150,11 @@ public sealed class RailRunner
             // Việc đã bị hủy trong lúc kiosk không theo dõi: dừng lệnh cũ của kiosk.
             if (state.Moving && state.LastId?.StartsWith("k-", StringComparison.Ordinal) == true)
                 await StopAsync(url, ct);
+            // 2026-11-30 23:02 (+07): khung đang rảnh và có người xem thì chụp một hình gửi lên.
+            // Không bật đèn, không lưu xuống đĩa.
+            else if (answer.Preview && state.Camera && !state.Moving
+                     && await _board.CaptureAsync(url, ct) is { } frame)
+                await _backend.PreviewAsync(deviceCode, frame, ct);
             return;
         }
 
@@ -153,6 +172,12 @@ public sealed class RailRunner
                 break;
             case "setzero":
                 await SetZeroAsync(run, ct);
+                break;
+            case "release":
+                await MotorModeAsync(run, true, ct);
+                break;
+            case "hold":
+                await MotorModeAsync(run, false, ct);
                 break;
             case "immediate":
             case "scheduled":
@@ -187,7 +212,7 @@ public sealed class RailRunner
     private async Task HomeAsync(Run run, CancellationToken ct)
     {
         var motion = await MoveAsync(
-            run, new BoardCommand("home", CommandId(run.Job), Speed: run.Job.SpeedMmPerSec), ct);
+            run, new BoardCommand("home", CommandId(run.Job), Percent: run.Job.SpeedPercent), ct);
         if (motion.Cancelled)
             return;
         if (motion.Arrived is { } at)
@@ -206,7 +231,7 @@ public sealed class RailRunner
         }
         var motion = await MoveAsync(run, new BoardCommand(
             "jog", CommandId(job), Axis: job.Axis, Distance: distance,
-            Speed: job.SpeedMmPerSec, MaxX: job.MaxX, MaxZ: job.MaxZ), ct);
+            Percent: job.SpeedPercent, MaxX: job.MaxX, MaxZ: job.MaxZ), ct);
         if (motion.Cancelled)
             return;
         if (motion.Arrived is { } at)
@@ -232,7 +257,35 @@ public sealed class RailRunner
             return;
         }
         _toldUnhomed.TryRemove(run.Device, out _);
+        NoteMode(run.Device, false);
         await FinishAsync(run, "homed", state, null, ct);
+    }
+
+    // 2026-11-30 22:54 (+07): bật hoặc tắt chế độ chỉnh tay trên mạch rồi đọc lại để chắc mạch đã đổi.
+    private async Task MotorModeAsync(Run run, bool release, CancellationToken ct)
+    {
+        var reply = await _board.SendAsync(run.Url, new BoardCommand("manual", On: release ? 1 : 0), ct);
+        if (!reply.Success)
+        {
+            var reason = reply.Reached ? Explain(reply.Error) : "Không gửi được lệnh tới mạch.";
+            await FinishAsync(run, "fail", null, reason, ct);
+            return;
+        }
+        var state = await _board.StatusAsync(run.Url, ct);
+        if (state is null || state.Manual != release)
+        {
+            await FinishAsync(run, "fail", null, "Mạch chưa xác nhận đã đổi chế độ động cơ.", ct);
+            return;
+        }
+        await FinishAsync(run, release ? "released" : "locked", null, null, ct);
+    }
+
+    private void NoteMode(string deviceCode, bool manual)
+    {
+        if (manual)
+            _toldManual[deviceCode] = true;
+        else
+            _toldManual.TryRemove(deviceCode, out _);
     }
 
     private void Broken(string deviceCode) => _outages.GetOrAdd(deviceCode, _ => new Outage(_now()));
@@ -244,6 +297,8 @@ public sealed class RailRunner
     {
         if (result == RailSend.Accepted && evt is "lost" or "fault")
             _toldUnhomed[deviceCode] = true;
+        if (result == RailSend.Accepted && evt is "released" or "locked")
+            NoteMode(deviceCode, evt == "released");
     }
 
     /// <summary>
@@ -298,7 +353,7 @@ public sealed class RailRunner
 
         var motion = await MoveAsync(run, new BoardCommand(
             "move", CommandId(job) + (stopped ? "-s" : ""), X: x, Z: z,
-            Speed: job.SpeedMmPerSec, MaxX: job.MaxX, MaxZ: job.MaxZ), ct);
+            Percent: job.SpeedPercent, MaxX: job.MaxX, MaxZ: job.MaxZ), ct);
         if (motion.Cancelled)
             return;
         if (motion.Arrived is not { } at)
@@ -436,7 +491,7 @@ public sealed class RailRunner
                 await StopAsync(run.Url, ct);
                 return Failed("Mất kết nối với mạch khi đang chạy.", true);
             }
-            if (now - started >= TimeSpan.FromSeconds(_options.MoveTimeoutSeconds))
+            if (now - started >= MoveLimit(run.Job))
             {
                 await StopAsync(run.Url, ct);
                 return Failed("Di chuyển quá thời gian cho phép.", true);
@@ -460,6 +515,16 @@ public sealed class RailRunner
                 return new Motion(null, true, null, false);
             }
         }
+    }
+
+    // 2026-11-30 22:54 (+07): tốc độ rất thấp thì cho thêm thời gian, tính theo hành trình dài nhất ở phần trăm đang đặt
+    // (100 % là khoảng 200 mm/s trục ngang, 40 mm/s trục đứng; nhân đôi để dư).
+    private TimeSpan MoveLimit(RailJob job)
+    {
+        var percent = Math.Clamp(job.SpeedPercent, 1, 100);
+        var slow = 2 * Math.Max((double)job.MaxX / (2.0 * percent), (double)job.MaxZ / (0.4 * percent));
+        var normal = (double)_options.MoveTimeoutSeconds;
+        return TimeSpan.FromSeconds(slow > 180 ? Math.Max(normal, slow + 60) : normal);
     }
 
     // 2026-11-29 21:14 (+07): sau khi hủy, chờ khung đứng rồi báo vị trí để máy chủ không giữ vị trí cũ.
@@ -585,6 +650,9 @@ public sealed class RailRunner
         "limit" => "Điểm đến nằm ngoài giới hạn mà mạch cho phép.",
         "busy" => "Mạch đang chạy lệnh khác.",
         "bad_request" => "Mạch không hiểu lệnh.",
+        "manual" => "Mạch đang chỉnh tay. Bấm \"Khóa động cơ\" hoặc \"Đặt gốc tại đây\".",
+        "driver" => "TMC2209 không trả lời mạch. Kiểm tra nguồn động cơ và dây UART.",
+        "stall" => "Động cơ bị kẹt hoặc chạm cuối hành trình, mạch đã dừng. Gỡ vật cản rồi đặt gốc lại.",
         "wifi" => "Mạch dừng vì mất Wi-Fi.",
         null or "" => "Mạch báo lỗi chuyển động.",
         _ => $"Mạch báo lỗi: {error}"
