@@ -158,6 +158,123 @@ public sealed class RailTests : IDisposable
         Assert.Equal("moved", Assert.Single(_server.Reports).Event);
     }
 
+    // 2026-11-30 17:06 (+07): đặt gốc, báo mất gốc và bắt đặt lại gốc sau mất mạng hoặc lỗi.
+    [Fact]
+    public async Task Set_zero_job_marks_the_current_position_and_reports_homed()
+    {
+        _board.State = new BoardRail("idle", false, 37, 12, null, null, null, true);
+        _server.Job = Job("setzero") with { BoxId = null };
+
+        await Once();
+
+        Assert.Equal(new[] { "unhomed", "homed" }, _server.Events);
+        Assert.Equal(new[] { "setzero" }, _board.Log);
+        var homed = _server.Reports[^1];
+        Assert.Equal(((decimal?)0m, (decimal?)0m), (homed.X, homed.Z));
+    }
+
+    [Fact]
+    public async Task Refused_set_zero_fails_with_a_reason()
+    {
+        _server.Job = Job("setzero") with { BoxId = null };
+        _board.Refuse = "busy";
+
+        await Once();
+
+        var report = Assert.Single(_server.Reports);
+        Assert.Equal("fail", report.Event);
+        Assert.False(string.IsNullOrWhiteSpace(report.Reason));
+    }
+
+    [Fact]
+    public async Task Lost_origin_is_reported_once_each_time()
+    {
+        _board.State = new BoardRail("idle", false, 0, 0, null, null, null, true);
+        await Once();
+        await Once();
+        Assert.Equal(new[] { "unhomed" }, _server.Events);
+
+        _board.State = _board.State with { Homed = true };
+        await Once();
+        _board.State = _board.State with { Homed = false };
+        await Once();
+
+        Assert.Equal(new[] { "unhomed", "unhomed" }, _server.Events);
+    }
+
+    [Fact]
+    public async Task Short_server_outage_keeps_the_origin()
+    {
+        _server.Down = true;
+        await Once();
+        _now += TimeSpan.FromSeconds(10);
+        _server.Down = false;
+        await Once();
+        _now += TimeSpan.FromSeconds(30);
+        await Once();
+
+        Assert.DoesNotContain("unzero", _board.Log);
+        Assert.Empty(_server.Events);
+    }
+
+    [Fact]
+    public async Task Long_idle_server_outage_forgets_the_origin_once()
+    {
+        _server.Down = true;
+        await Once();
+        _now += TimeSpan.FromSeconds(25);
+        await Once();
+        await Once();
+        _server.Down = false;
+        await Once();
+
+        Assert.Single(_board.Log, entry => entry == "unzero");
+        Assert.Equal(new[] { "unhomed" }, _server.Events);
+    }
+
+    [Fact]
+    public async Task Board_back_after_a_long_silence_forgets_the_origin_before_taking_a_job()
+    {
+        _board.Online = false;
+        await Once();
+        _now += TimeSpan.FromSeconds(25);
+        _board.Online = true;
+
+        await Once();
+
+        Assert.Equal("unzero", _board.Log[0]);
+        Assert.Equal("unhomed", _server.Events[0]);
+    }
+
+    [Fact]
+    public async Task Motion_fault_forgets_the_origin_on_the_next_poll()
+    {
+        _server.Job = Job();
+        _board.Forgets = true;
+        await Once();
+        _server.Job = null;
+        _board.Forgets = false;
+
+        await Once();
+
+        Assert.Contains("unzero", _board.Log);
+        Assert.Equal(new[] { "fault" }, _server.Events);
+    }
+
+    [Fact]
+    public async Task Board_that_cannot_forget_the_origin_takes_no_job()
+    {
+        _server.Job = Job();
+        _board.Forgets = true;
+        await Once();
+        _board.RefuseUnzero = true;
+        var asked = _server.Asked;
+
+        await Once();
+
+        Assert.Equal(asked, _server.Asked);
+    }
+
     [Fact]
     public async Task Missing_picture_fails_the_attempt()
     {
@@ -248,11 +365,14 @@ public sealed class RailTests : IDisposable
         Assert.Empty(_server.Events);
         Assert.Equal(job.RunId, Assert.Single(_spool.Pending(Device)).RunId);
         Assert.Equal("lost", _spool.KeptReport(Device)!.Event);
+        Assert.DoesNotContain("unzero", _board.Log);
 
         // Còn mất liên lạc thì không nhận việc mới.
         var asked = _server.Asked;
         await Once();
         Assert.Equal(asked, _server.Asked);
+        // 2026-11-30 17:06 (+07): mất máy chủ thì mạch bị bắt bỏ gốc ngay cả khi chưa có mạng lại.
+        Assert.Contains("unzero", _board.Log);
 
         _server.Down = false;
         _server.Job = null;
@@ -665,6 +785,7 @@ public sealed class RailTests : IDisposable
         public bool Online = true;
         public bool Forgets;
         public bool SilentAfterCommand;
+        public bool RefuseUnzero;
         public int MovingFor = 2;
         public string? Refuse;
         public byte[]? Picture = Jpeg;
@@ -696,9 +817,21 @@ public sealed class RailTests : IDisposable
                 _left = 0;
             if (command.Command is "lamp" or "stop")
                 return Task.FromResult(new BoardReply(true, true, null));
+            if (command.Command == "unzero")
+            {
+                if (RefuseUnzero)
+                    return Task.FromResult(new BoardReply(true, false, "bad_request"));
+                State = State with { Homed = false };
+                return Task.FromResult(new BoardReply(true, true, null));
+            }
             Commands.Add(command);
             if (Refuse is not null)
                 return Task.FromResult(new BoardReply(true, false, Refuse));
+            if (command.Command == "setzero")
+            {
+                State = new BoardRail("idle", true, 0, 0, "setzero", "", null, true);
+                return Task.FromResult(new BoardReply(true, true, null));
+            }
             _running = command;
             _left = MovingFor;
             return Task.FromResult(new BoardReply(true, true, null));

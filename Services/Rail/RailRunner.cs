@@ -21,6 +21,11 @@ public sealed class RailRunner
     private readonly Func<DateTime> _now;
     private readonly Func<TimeSpan, CancellationToken, Task> _wait;
     private readonly ConcurrentDictionary<string, DateTime> _resendAfter = new(StringComparer.OrdinalIgnoreCase);
+    // 2026-11-30 17:06 (+07): mất mạng hoặc lỗi chuyển động thì bắt đặt lại gốc, vì cụm camera có thể đã bị
+    // di chuyển bằng tay mà mạch không biết.
+    private readonly ConcurrentDictionary<string, Outage> _outages = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _mustForget = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _toldUnhomed = new(StringComparer.OrdinalIgnoreCase);
 
     public RailRunner(
         IRailBackend backend,
@@ -59,6 +64,12 @@ public sealed class RailRunner
         public bool Capture => Job.Kind is "immediate" or "scheduled";
     }
 
+    private sealed class Outage(DateTime since)
+    {
+        public DateTime Since { get; } = since;
+        public bool Handled { get; set; }
+    }
+
     private sealed record Motion(BoardRail? Arrived, bool Cancelled, string? Reason, bool Fault);
 
     public async Task RunOnceAsync(string deviceCode, string url, CancellationToken ct)
@@ -68,6 +79,15 @@ public sealed class RailRunner
         // 2026-11-29 23:00 (+07): ảnh và báo cáo đang chờ vẫn được gửi.
         if (state is null)
         {
+            Broken(deviceCode);
+            await FlushAsync(deviceCode, ct);
+            return;
+        }
+
+        // 2026-11-30 17:06 (+07): bắt mạch bỏ gốc trước khi báo gì hay nhận việc mới.
+        state = await ForgetOriginIfDueAsync(deviceCode, url, state, ct);
+        if (state is null)
+        {
             await FlushAsync(deviceCode, ct);
             return;
         }
@@ -75,15 +95,39 @@ public sealed class RailRunner
         // BR-86: đã mất liên lạc giữa chừng thì phải báo xong rồi mới nhận việc mới.
         if (_spool.KeptReport(deviceCode) is { } kept)
         {
-            if (await _backend.ReportAsync(kept, ct) == RailSend.Unreachable)
+            var sent = await _backend.ReportAsync(kept, ct);
+            if (sent == RailSend.Unreachable)
+            {
+                Broken(deviceCode);
                 return;
+            }
+            NoteReported(deviceCode, kept.Event, sent);
             _spool.ForgetReport(deviceCode);
             _resendAfter.TryRemove(deviceCode, out _);
         }
 
+        // 2026-11-30 17:06 (+07): mạch mất gốc (mất điện, mất Wi-Fi, bị bắt bỏ gốc) thì báo máy chủ một lần.
+        if (state.Homed)
+            _toldUnhomed.TryRemove(deviceCode, out _);
+        else if (!_toldUnhomed.ContainsKey(deviceCode))
+        {
+            var told = await _backend.ReportAsync(
+                new RailReport(deviceCode, "unhomed", Reason: "Mạch mất gốc, cần đặt lại gốc."), ct);
+            if (told == RailSend.Unreachable)
+            {
+                Broken(deviceCode);
+                return;
+            }
+            _toldUnhomed[deviceCode] = true;
+        }
+
         var answer = await _backend.GetJobAsync(deviceCode, ct);
         if (!answer.Reached)
+        {
+            Broken(deviceCode);
             return;
+        }
+        _outages.TryRemove(deviceCode, out _);
         var job = answer.Job;
         await ResendPicturesAsync(deviceCode, job?.RunId, ct);
 
@@ -107,6 +151,9 @@ public sealed class RailRunner
             case "manual":
                 await JogAsync(run, ct);
                 break;
+            case "setzero":
+                await SetZeroAsync(run, ct);
+                break;
             case "immediate":
             case "scheduled":
                 await CaptureAsync(run, ct);
@@ -125,11 +172,13 @@ public sealed class RailRunner
             return;
         if (_spool.KeptReport(deviceCode) is { } kept)
         {
-            if (await _backend.ReportAsync(kept, ct) == RailSend.Unreachable)
+            var sent = await _backend.ReportAsync(kept, ct);
+            if (sent == RailSend.Unreachable)
             {
                 _resendAfter[deviceCode] = _now() + ResendPause;
                 return;
             }
+            NoteReported(deviceCode, kept.Event, sent);
             _spool.ForgetReport(deviceCode);
         }
         await ResendPicturesAsync(deviceCode, null, ct);
@@ -164,6 +213,68 @@ public sealed class RailRunner
             await FinishAsync(run, "moved", at, null, ct);
         else
             await FinishAsync(run, motion.Fault ? "fault" : "fail", null, motion.Reason, ct);
+    }
+
+    // 2026-11-30 17:06 (+07): quản trị hệ thống xác nhận cụm camera đang nằm đúng vạch gốc. Mạch không chạy.
+    private async Task SetZeroAsync(Run run, CancellationToken ct)
+    {
+        var reply = await _board.SendAsync(run.Url, new BoardCommand("setzero"), ct);
+        if (!reply.Success)
+        {
+            var reason = reply.Reached ? Explain(reply.Error) : "Không gửi được lệnh tới mạch.";
+            await FinishAsync(run, "fail", null, reason, ct);
+            return;
+        }
+        var state = await _board.StatusAsync(run.Url, ct);
+        if (state is not { Homed: true })
+        {
+            await FinishAsync(run, "fail", null, "Mạch chưa xác nhận đã đặt gốc.", ct);
+            return;
+        }
+        _toldUnhomed.TryRemove(run.Device, out _);
+        await FinishAsync(run, "homed", state, null, ct);
+    }
+
+    private void Broken(string deviceCode) => _outages.GetOrAdd(deviceCode, _ => new Outage(_now()));
+
+    private void MustForget(string deviceCode) => _mustForget[deviceCode] = true;
+
+    // Máy chủ nhận "lost" hoặc "fault" là đã tự đánh dấu mất gốc, không cần báo thêm.
+    private void NoteReported(string deviceCode, string evt, RailSend result)
+    {
+        if (result == RailSend.Accepted && evt is "lost" or "fault")
+            _toldUnhomed[deviceCode] = true;
+    }
+
+    /// <summary>
+    /// Mất liên lạc đủ lâu (với máy chủ hoặc với mạch) hay vừa có lỗi thì gửi "unzero".
+    /// Trả null khi mạch chưa bỏ gốc được: chưa nhận việc nào.
+    /// </summary>
+    private async Task<BoardRail?> ForgetOriginIfDueAsync(
+        string deviceCode, string url, BoardRail state, CancellationToken ct)
+    {
+        if (_outages.TryGetValue(deviceCode, out var outage) && !outage.Handled
+            && _now() - outage.Since >= TimeSpan.FromSeconds(_options.LostAfterSeconds))
+        {
+            outage.Handled = true;
+            MustForget(deviceCode);
+        }
+        if (!_mustForget.ContainsKey(deviceCode))
+            return state;
+        var reply = await _board.SendAsync(url, new BoardCommand("unzero"), ct);
+        if (!reply.Success)
+        {
+            if (!reply.Reached)
+                Broken(deviceCode);
+            else
+                _logger.LogWarning(
+                    "Khung ray {Device}: mạch không nhận lệnh unzero ({Error}), cần nạp bản mới. Chưa nhận việc.",
+                    deviceCode, reply.Error);
+            return null;
+        }
+        _mustForget.TryRemove(deviceCode, out _);
+        _logger.LogWarning("Khung ray {Device}: đã bắt mạch bỏ gốc, cần đặt lại gốc.", deviceCode);
+        return state with { Homed = false };
     }
 
     private async Task CaptureAsync(Run run, CancellationToken ct)
@@ -372,9 +483,13 @@ public sealed class RailRunner
     {
         if (evt is "fail" or "fault")
             _logger.LogWarning("Khung ray {Device}: {Event} - {Reason}", run.Device, evt, reason);
+        // 2026-11-30 17:06 (+07): lỗi chuyển động (kẹt, mất mạch giữa đường) thì vị trí không còn đáng tin.
+        if (evt == "fault")
+            MustForget(run.Device);
         var report = new RailReport(
             run.Device, evt, run.Job.BoxId, run.Job.RunId, at?.X, at?.Z, reason);
-        while (await _backend.ReportAsync(report, ct) == RailSend.Unreachable)
+        RailSend sent;
+        while ((sent = await _backend.ReportAsync(report, ct)) == RailSend.Unreachable)
         {
             if (ServerGone(run))
             {
@@ -386,6 +501,7 @@ public sealed class RailRunner
             }
             await _wait(SendAgain, ct);
         }
+        NoteReported(run.Device, evt, sent);
     }
 
     private bool ServerGone(Run run)
@@ -397,6 +513,7 @@ public sealed class RailRunner
     private void KeepLost(Run run, string reason)
     {
         _logger.LogWarning("Khung ray {Device}: {Reason}", run.Device, reason);
+        MustForget(run.Device);
         _spool.KeepReport(new RailReport(run.Device, "lost", run.Job.BoxId, run.Job.RunId, Reason: reason));
     }
 
@@ -463,7 +580,8 @@ public sealed class RailRunner
 
     internal static string Explain(string? error) => error switch
     {
-        "no_origin" => "Mạch chưa đặt gốc. Đưa cụm camera về góc gốc rồi đặt gốc (lệnh setzero).",
+        // 2026-11-30 17:06 (+07): nhắc nút trên web.
+        "no_origin" => "Mạch chưa đặt gốc. Đưa cụm camera về vạch gốc rồi bấm \"Đặt gốc tại đây\" (hoặc gõ setzero).",
         "limit" => "Điểm đến nằm ngoài giới hạn mà mạch cho phép.",
         "busy" => "Mạch đang chạy lệnh khác.",
         "bad_request" => "Mạch không hiểu lệnh.",
