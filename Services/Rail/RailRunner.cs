@@ -170,6 +170,9 @@ public sealed class RailRunner
             case "manual":
                 await JogAsync(run, ct);
                 break;
+            case "goto":
+                await GoToAsync(run, ct);
+                break;
             case "setzero":
                 await SetZeroAsync(run, ct);
                 break;
@@ -231,6 +234,26 @@ public sealed class RailRunner
         }
         var motion = await MoveAsync(run, new BoardCommand(
             "jog", CommandId(job), Axis: job.Axis, Distance: distance,
+            Percent: job.SpeedPercent, MaxX: job.MaxX, MaxZ: job.MaxZ), ct);
+        if (motion.Cancelled)
+            return;
+        if (motion.Arrived is { } at)
+            await FinishAsync(run, "moved", at, null, ct);
+        else
+            await FinishAsync(run, motion.Fault ? "fault" : "fail", null, motion.Reason, ct);
+    }
+
+    // 2026-12-01 10:37 (+07): đưa camera tới một điểm. Mạch cho hai trục chạy cùng lúc theo đường thẳng.
+    private async Task GoToAsync(Run run, CancellationToken ct)
+    {
+        var job = run.Job;
+        if (job.X is not decimal x || job.Z is not decimal z)
+        {
+            await FinishAsync(run, "fail", null, "Lệnh đưa camera tới điểm thiếu tọa độ.", ct);
+            return;
+        }
+        var motion = await MoveAsync(run, new BoardCommand(
+            "move", CommandId(job), X: x, Z: z,
             Percent: job.SpeedPercent, MaxX: job.MaxX, MaxZ: job.MaxZ), ct);
         if (motion.Cancelled)
             return;
@@ -639,7 +662,7 @@ public sealed class RailRunner
     // 2026-11-29 20:57 (+07): việc về gốc và chạy tay không có mã lượt chụp, dùng mốc phát việc để mạch
     // không coi lệnh mới là lệnh cũ. Mã phải ngắn hơn 48 ký tự.
     internal static string CommandId(RailJob job)
-        => job.Kind is "home" or "manual" && job.IssuedAt is long issued
+        => job.Kind is "home" or "manual" or "goto" && job.IssuedAt is long issued
             ? $"k-{issued:x}-{job.Attempts}"
             : $"k-{(job.RunId ?? job.BoxId ?? job.RailId):N}-{job.Attempts}";
 

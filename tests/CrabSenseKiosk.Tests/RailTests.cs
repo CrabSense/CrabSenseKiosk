@@ -158,6 +158,33 @@ public sealed class RailTests : IDisposable
         Assert.Equal("moved", Assert.Single(_server.Reports).Event);
     }
 
+    // 2026-12-01 10:37 (+07): đưa camera tới điểm gửi một lệnh "move" cho cả hai trục.
+    [Fact]
+    public async Task Go_to_point_sends_one_move_for_both_axes_and_reports_moved()
+    {
+        _server.Job = Job("goto") with { BoxId = null, X = 120m, Z = 45m, IssuedAt = 1_795_960_000_000 };
+
+        await Once();
+
+        var move = _board.Commands[0];
+        Assert.Equal(("move", (decimal?)120m, (decimal?)45m), (move.Command, move.X, move.Z));
+        Assert.StartsWith("k-", move.Id);
+        Assert.True(move.Id!.Length < 48);
+        Assert.Equal("moved", Assert.Single(_server.Reports).Event);
+        Assert.Empty(_server.Uploads);
+    }
+
+    [Fact]
+    public async Task Go_to_point_without_coordinates_fails_without_moving()
+    {
+        _server.Job = Job("goto") with { BoxId = null, X = null, Z = null };
+
+        await Once();
+
+        Assert.Equal("fail", Assert.Single(_server.Reports).Event);
+        Assert.Empty(_board.Log);
+    }
+
     // 2026-11-30 17:06 (+07): đặt gốc, báo mất gốc và bắt đặt lại gốc sau mất mạng hoặc lỗi.
     [Fact]
     public async Task Set_zero_job_marks_the_current_position_and_reports_homed()
