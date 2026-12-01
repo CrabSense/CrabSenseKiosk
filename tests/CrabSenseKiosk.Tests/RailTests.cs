@@ -187,6 +187,20 @@ public sealed class RailTests : IDisposable
         Assert.Empty(_board.Log);
     }
 
+    // 2026-12-01 21:56 (+07): bốn góc đi từ controller lên máy chủ và từ web xuống controller.
+    [Fact]
+    public async Task Corners_are_reported_when_idle_and_new_ones_go_to_the_board()
+    {
+        _board.State = new BoardRail("idle", true, 0, 0, null, null, null, true, Corners: ";;;");
+        _server.NewCorners = "0,0;;;";
+
+        await Once();
+
+        Assert.Equal(";;;", Assert.Single(_server.HeldCorners));
+        var sent = Assert.Single(_board.Commands);
+        Assert.Equal(("corners", "0,0;;;"), (sent.Command, sent.Data));
+    }
+
     // 2026-11-30 17:06 (+07): đặt gốc, báo mất gốc và bắt đặt lại gốc sau mất mạng hoặc lỗi.
     [Fact]
     public async Task Set_zero_job_marks_the_current_position_and_reports_homed()
@@ -805,6 +819,7 @@ public sealed class RailTests : IDisposable
 
         var answer = await client.GetJobAsync(Device, default);
         Assert.True(answer.Reached);
+        Assert.Null(answer.Corners);
         Assert.Equal((runId, "home", 50), (answer.Job!.RunId!.Value, answer.Job.Kind, answer.Job.SpeedPercent));
         Assert.Equal(RailSend.Accepted, await client.ReportAsync(new RailReport(Device, "homed"), default));
     }
@@ -869,13 +884,17 @@ public sealed class RailTests : IDisposable
         public List<RailReport> Reports { get; } = [];
         public List<RailImage> Uploads { get; } = [];
 
-        public Task<RailJobAnswer> GetJobAsync(string deviceCode, CancellationToken ct)
+        public string? NewCorners;
+        public List<string?> HeldCorners { get; } = [];
+
+        public Task<RailJobAnswer> GetJobAsync(string deviceCode, CancellationToken ct, string? corners = null)
         {
             Asked++;
+            HeldCorners.Add(corners);
             OnAsk?.Invoke(Asked);
             return Task.FromResult(Down && !StayReachableForJobs
                 ? new RailJobAnswer(false, null)
-                : new RailJobAnswer(true, Job, Preview));
+                : new RailJobAnswer(true, Job, Preview, NewCorners));
         }
 
         public bool Preview;

@@ -28,9 +28,11 @@ public sealed class RailBackendClient : IRailBackend
         _logger = logger;
     }
 
-    public async Task<RailJobAnswer> GetJobAsync(string deviceCode, CancellationToken ct)
+    public async Task<RailJobAnswer> GetJobAsync(string deviceCode, CancellationToken ct, string? corners = null)
     {
-        if (Url($"/api/rails/jobs?deviceCode={Uri.EscapeDataString(deviceCode)}") is not { } url)
+        // 2026-12-01 21:56 (+07): kèm bốn góc controller đang giữ.
+        var held = corners is null ? "" : $"&corners={Uri.EscapeDataString(corners)}";
+        if (Url($"/api/rails/jobs?deviceCode={Uri.EscapeDataString(deviceCode)}{held}") is not { } url)
             return new RailJobAnswer(false, null);
         try
         {
@@ -42,7 +44,10 @@ public sealed class RailBackendClient : IRailBackend
                 return new RailJobAnswer(false, null);
             }
             var body = await response.Content.ReadFromJsonAsync<Envelope<RailJob>>(cancellationToken: ct);
-            return new RailJobAnswer(true, body?.Data, response.Headers.Contains("X-Rail-Preview"));
+            var write = response.Headers.TryGetValues("X-Rail-Corners", out var values)
+                ? values.FirstOrDefault()
+                : null;
+            return new RailJobAnswer(true, body?.Data, response.Headers.Contains("X-Rail-Preview"), write);
         }
         catch (Exception ex) when (Transient(ex, ct))
         {

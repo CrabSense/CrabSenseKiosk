@@ -135,13 +135,17 @@ public sealed class RailRunner
             _toldUnhomed[deviceCode] = true;
         }
 
-        var answer = await _backend.GetJobAsync(deviceCode, ct);
+        var answer = await _backend.GetJobAsync(deviceCode, ct, state.Corners);
         if (!answer.Reached)
         {
             Broken(deviceCode);
             return;
         }
         _outages.TryRemove(deviceCode, out _);
+        // 2026-12-01 21:56 (+07): bốn góc ghi trên web chuyển xuống controller giữ. Controller không nhận thì lần hỏi sau
+        // báo lại góc cũ cho máy chủ.
+        if (answer.Corners is { } corners)
+            await _board.SendAsync(url, new BoardCommand("corners", Data: corners), ct);
         var job = answer.Job;
         await ResendPicturesAsync(deviceCode, job?.RunId, ct);
 

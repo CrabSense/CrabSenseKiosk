@@ -79,7 +79,8 @@ public enum RailSend
 }
 
 // 2026-11-30 23:02 (+07): Preview = có người đang xem camera của khung trên web, cần gửi hình.
-public sealed record RailJobAnswer(bool Reached, RailJob? Job, bool Preview = false);
+// 2026-12-01 21:56 (+07): Corners = bốn góc vừa ghi trên web, cần chuyển xuống controller giữ.
+public sealed record RailJobAnswer(bool Reached, RailJob? Job, bool Preview = false, string? Corners = null);
 
 /// <summary>Trạng thái chuyển động do mạch trả về trong GET /api/status.</summary>
 public sealed record BoardRail(
@@ -92,7 +93,9 @@ public sealed record BoardRail(
     string? Error,
     bool Camera,
     // 2026-11-30 22:54 (+07): mạch đang chỉnh tay (động cơ nhả lực). Mạch bản cũ không gửi thì là false.
-    bool Manual = false)
+    bool Manual = false,
+    // 2026-12-01 21:56 (+07): bốn góc controller đang giữ. Controller bản cũ không gửi thì là null.
+    string? Corners = null)
 {
     public bool Moving => string.Equals(State, "moving", StringComparison.OrdinalIgnoreCase);
 }
@@ -110,11 +113,13 @@ public sealed record BoardCommand(
     int? Percent = null,
     decimal? MaxX = null,
     decimal? MaxZ = null,
-    int? On = null);
+    int? On = null,
+    string? Data = null);
 
 public interface IRailBackend
 {
-    Task<RailJobAnswer> GetJobAsync(string deviceCode, CancellationToken ct);
+    /// <summary>corners: bốn góc controller đang giữ, chỉ gửi ở lần hỏi việc lúc rảnh để máy chủ biết và trả góc mới.</summary>
+    Task<RailJobAnswer> GetJobAsync(string deviceCode, CancellationToken ct, string? corners = null);
     Task<RailSend> ReportAsync(RailReport report, CancellationToken ct);
     Task<RailSend> UploadAsync(RailImage image, byte[] jpeg, CancellationToken ct);
     /// <summary>Hình xem trực tiếp. Mất cũng không sao: không lưu, không gửi lại.</summary>
