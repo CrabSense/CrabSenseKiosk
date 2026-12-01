@@ -155,6 +155,8 @@ public sealed class RailTests : IDisposable
 
         var jog = _board.Commands[0];
         Assert.Equal(("jog", "x", (decimal?)-15m), (jog.Command, jog.Axis, jog.Distance));
+        Assert.Equal(800m, jog.MaxX);
+        Assert.Equal(600m, jog.MaxZ);
         Assert.Equal("moved", Assert.Single(_server.Reports).Event);
     }
 

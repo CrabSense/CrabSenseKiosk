@@ -234,7 +234,9 @@ public sealed class RailRunner
         }
         var motion = await MoveAsync(run, new BoardCommand(
             "jog", CommandId(job), Axis: job.Axis, Distance: distance,
-            Percent: job.SpeedPercent, MaxX: job.MaxX, MaxZ: job.MaxZ), ct);
+            Percent: job.SpeedPercent,
+            MaxX: job.MaxX > 0 ? job.MaxX : null,
+            MaxZ: job.MaxZ > 0 ? job.MaxZ : null), ct);
         if (motion.Cancelled)
             return;
         if (motion.Arrived is { } at)
