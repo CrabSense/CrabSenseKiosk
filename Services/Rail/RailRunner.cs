@@ -374,6 +374,13 @@ public sealed class RailRunner
             return;
         }
 
+        var before = await _board.StatusAsync(run.Url, ct);
+        if (before is { Camera: false })
+        {
+            await FinishAsync(run, "fail", null, Explain("camera"), ct);
+            return;
+        }
+
         var motion = await MoveAsync(run, new BoardCommand(
             "move", CommandId(job) + (stopped ? "-s" : ""), X: x, Z: z,
             Percent: job.SpeedPercent, MaxX: job.MaxX, MaxZ: job.MaxZ), ct);
@@ -417,7 +424,7 @@ public sealed class RailRunner
         }
         if (jpeg is null)
         {
-            await FinishAsync(run, "fail", at, "Camera trên mạch không trả được ảnh.", ct);
+            await FinishAsync(run, "fail", at, Explain("camera"), ct);
             return;
         }
 
@@ -676,6 +683,9 @@ public sealed class RailRunner
         "manual" => "Mạch đang chỉnh tay. Bấm \"Khóa động cơ\" hoặc \"Đặt gốc tại đây\".",
         "driver" => "TMC2209 không trả lời mạch. Kiểm tra nguồn động cơ và dây UART.",
         "stall" => "Động cơ bị kẹt hoặc chạm cuối hành trình, mạch đã dừng. Gỡ vật cản rồi đặt gốc lại.",
+        "pulse" => "Mạch không phát được xung STEP. Kiểm tra timer và chân xung trên board.",
+        "noload" => "TMC không thấy tải khi đang chạy. Kiểm tra dây STEP và động cơ.",
+        "camera" => "Camera trên mạch không sẵn sàng hoặc không trả được ảnh.",
         "wifi" => "Mạch dừng vì mất Wi-Fi.",
         null or "" => "Mạch báo lỗi chuyển động.",
         _ => $"Mạch báo lỗi: {error}"
