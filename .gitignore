@@ -81,3 +81,6 @@ tools/__pycache__/
 
 # Local water bench evidence and operator configuration
 water-bench-spool/
+
+# Anh khung ray cho gui
+rail-spool/

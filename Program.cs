@@ -1,6 +1,7 @@
 using CrabSenseKiosk.Data;
 using CrabSenseKiosk.Middleware;
 using CrabSenseKiosk.Services;
+using CrabSenseKiosk.Services.Rail;
 using CrabSenseKiosk.Services.WaterBench;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi.Models;
@@ -91,6 +92,25 @@ try
     builder.Services.AddHostedService<KioskHeartbeatWorker>();
     builder.Services.AddHttpClient("camera-recording").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
     builder.Services.AddHostedService<CameraRecordingWorker>();
+
+    // 2026-11-29 20:30 (+07): khung ray camera: nhận việc, điều khiển mạch, gửi ảnh.
+    builder.Services.Configure<RailOptions>(builder.Configuration.GetSection(RailOptions.SectionName));
+    // Không mang khóa trại theo chuyển hướng HTTP. Thời hạn từng lệnh do lớp gọi đặt.
+    builder.Services.AddHttpClient(RailBackendClient.HttpName, c => c.Timeout = TimeSpan.FromSeconds(70))
+        .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+    builder.Services.AddHttpClient(RailBoardClient.HttpName)
+        .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+    builder.Services.AddSingleton<IRailBackend, RailBackendClient>();
+    builder.Services.AddSingleton<IRailBoard, RailBoardClient>();
+    builder.Services.AddSingleton(sp =>
+    {
+        var folder = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<RailOptions>>().Value.SpoolDirectory;
+        return new RailSpool(
+            Path.Combine(builder.Environment.ContentRootPath, folder),
+            sp.GetRequiredService<ILogger<RailSpool>>());
+    });
+    builder.Services.AddSingleton<RailRunner>();
+    builder.Services.AddHostedService<RailWorker>();
 
     builder.Services.Configure<WaterBenchOptions>(builder.Configuration.GetSection(WaterBenchOptions.SectionName));
     builder.Services.AddSingleton<WaterBenchSession>(sp =>
