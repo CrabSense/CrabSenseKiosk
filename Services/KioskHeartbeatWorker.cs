@@ -1,13 +1,55 @@
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Http.Json;
+using System.Net.Sockets;
 using Microsoft.Extensions.Options;
 
 namespace CrabSenseKiosk.Services;
 
+// 2026-12-03 13:45 (+07): heartbeat tự lấy IP LAN hiện tại của máy Kiosk; IP khai trong cấu hình chỉ được dùng khi còn là địa chỉ của máy này (trước đây đổi Wi-Fi vẫn báo IP cũ).
 // A kiosk heartbeat proves gateway-to-cloud reachability, not camera/ESP32 health.
 public sealed class KioskHeartbeatWorker(IHttpClientFactory clients,IOptions<EdgeGatewayOptions> options,ILogger<KioskHeartbeatWorker> logger,KioskMonitoringMetrics? metrics=null):BackgroundService
 {
     private readonly EdgeGatewayOptions settings=options.Value;
+    /// <summary>
+    /// Chọn IP LAN để báo lên BE: giữ IP đã khai nếu máy còn dùng nó, nếu không thì lấy IP của card mạng đang đi ra ngoài.
+    /// </summary>
+    internal static string? PickLanIp(string? configured, IReadOnlyCollection<string> local, string? routed)
+    {
+        var want = configured?.Trim();
+        if (!string.IsNullOrEmpty(want) && local.Contains(want, StringComparer.OrdinalIgnoreCase)) return want;
+        if (!string.IsNullOrEmpty(routed) && local.Contains(routed, StringComparer.OrdinalIgnoreCase)) return routed;
+        return local.FirstOrDefault(ControllerEndpointRegistry.IsPrivate) ?? (string.IsNullOrEmpty(want) ? null : want);
+    }
+
+    private static string? LanIp(string? configured, Uri backend)
+    {
+        try
+        {
+            var local = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+                .Select(a => a.Address)
+                .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a))
+                .Select(a => a.ToString())
+                .Distinct()
+                .ToList();
+            string? routed = null;
+            try
+            {
+                using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                socket.Connect(Dns.GetHostAddresses(backend.Host).First(a => a.AddressFamily == AddressFamily.InterNetwork), 443);
+                routed = (socket.LocalEndPoint as IPEndPoint)?.Address.ToString();
+            }
+            catch { /* không dò được đường ra, dùng danh sách card mạng */ }
+            return PickLanIp(configured, local, routed);
+        }
+        catch
+        {
+            return string.IsNullOrWhiteSpace(configured) ? null : configured.Trim();
+        }
+    }
+
     internal static Uri? Endpoint(string backend)
     {
         if(!Uri.TryCreate(backend.TrimEnd('/')+"/",UriKind.Absolute,out var uri)||
@@ -23,7 +65,7 @@ public sealed class KioskHeartbeatWorker(IHttpClientFactory clients,IOptions<Edg
         client.Timeout=TimeSpan.FromSeconds(8);
         using var req=new HttpRequestMessage(HttpMethod.Post,endpoint);
         req.Headers.Add("X-Kiosk-Key",settings.KioskSecret.Trim());
-        req.Content=JsonContent.Create(new {lanIp=string.IsNullOrWhiteSpace(settings.KioskLanIp)?null:settings.KioskLanIp.Trim()});
+        req.Content=JsonContent.Create(new {lanIp=LanIp(settings.KioskLanIp,endpoint)});
         using var res=await client.SendAsync(req,ct);
         return res.StatusCode;
     }
