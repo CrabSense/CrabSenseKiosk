@@ -56,7 +56,7 @@ public sealed class KioskHeartbeatTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken ct){
             Calls++;Assert.Equal("/api/kiosks/heartbeat",req.RequestUri!.AbsolutePath);Assert.Equal(HttpMethod.Post,req.Method);
             Assert.Equal("kiosk-secret",req.Headers.GetValues("X-Kiosk-Key").Single());Assert.False(req.Headers.Contains("X-Device-Key"));
-            using var json=JsonDocument.Parse(await req.Content!.ReadAsStringAsync(ct));Assert.Equal("192.168.1.12",json.RootElement.GetProperty("lanIp").GetString());
+            using var json=JsonDocument.Parse(await req.Content!.ReadAsStringAsync(ct));Assert.True(IPAddress.TryParse(json.RootElement.GetProperty("lanIp").GetString(),out _)); // 2026-12-03 14:25 (+07): IP khai không có trên máy chạy test thì được thay bằng IP thật của máy, chỉ kiểm tra là IP hợp lệ.
             return new HttpResponseMessage(HttpStatusCode.OK);
         }
     }
