@@ -56,7 +56,7 @@ public sealed class WaterBenchCrossIntegrationTests
         PasswordHash="not-a-login-password",Role=role};
     private static async Task<Fixture> Seed(string cs,DateTimeOffset origin)
     {
-        await using var db=new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(cs).Options);
+        await using var db=new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(cs, npgsql => { npgsql.MigrationsAssembly(typeof(AppDbContext).Assembly.FullName); npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "be"); npgsql.CommandTimeout(120); }).Options);
         await db.Database.MigrateAsync();
         // The service is fresh for this job; refuse leftover test or application evidence.
         Assert.Empty(await db.WaterBenchEvidence.ToListAsync());
@@ -143,7 +143,7 @@ public sealed class WaterBenchCrossIntegrationTests
     private static TestServer Server(string cs,Fixture f,PrivateStorage storage)=>new(new WebHostBuilder()
         .ConfigureServices(s=>{
             s.AddLogging();s.AddHttpContextAccessor();
-            s.AddDbContext<AppDbContext>(o=>o.UseNpgsql(cs));
+            s.AddDbContext<AppDbContext>(o=>o.UseNpgsql(cs, npgsql => { npgsql.MigrationsAssembly(typeof(AppDbContext).Assembly.FullName); npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "be"); npgsql.CommandTimeout(120); }));
             s.AddScoped<IUnitOfWork,UnitOfWork>();s.AddScoped<IKioskProvisioningService,KioskProvisioningService>();
             s.AddScoped<ICurrentUserService,CrabSenseBE.Api.Services.CurrentUserService>();
             s.AddSingleton<IMediaStorageService>(storage);
@@ -236,7 +236,7 @@ public sealed class WaterBenchCrossIntegrationTests
             var view=await Data(stale);Assert.False(view.GetProperty("fresh").GetBoolean());
             Assert.Equal(JsonValueKind.Null,view.GetProperty("phPinMv").ValueKind);
         }
-        await using var db=new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(cs).Options);
+        await using var db=new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(cs, npgsql => { npgsql.MigrationsAssembly(typeof(AppDbContext).Assembly.FullName); npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "be"); npgsql.CommandTimeout(120); }).Options);
         var saved=Assert.Single(await db.WaterBenchSensorDiagnostics.Where(x=>x.StationId==f.Station).ToListAsync());
         Assert.Equal(1385,saved.PhPinMv);Assert.Equal(1L,saved.Sequence);
         Assert.Empty(await db.WaterBenchEvidence.ToListAsync());
@@ -360,7 +360,7 @@ public sealed class WaterBenchCrossIntegrationTests
                 }
             }
             Assert.Equal(firstReceipt,localItems[start.EventId].GetProperty("receiptId").GetGuid());
-            await using var db=new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(cs).Options);
+            await using var db=new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(cs, npgsql => { npgsql.MigrationsAssembly(typeof(AppDbContext).Assembly.FullName); npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "be"); npgsql.CommandTimeout(120); }).Options);
             Assert.Equal(16,await db.WaterBenchEvidence.CountAsync(x=>x.StationId==f.Station));
             Assert.Equal(3,await db.MediaAssets.CountAsync(x=>x.DeviceId==f.Camera&&!x.IsShared));
             Assert.Empty(await db.WaterBenchResultAssessments.ToListAsync());Assert.Empty(await db.WaterAnalysisRuns.Where(x=>x.FarmingAreaId==f.Area).ToListAsync());
