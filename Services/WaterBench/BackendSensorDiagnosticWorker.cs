@@ -18,8 +18,8 @@ public sealed class BackendSensorDiagnosticWorker(IHttpClientFactory clients,IOp
     {
         if(!options.Value.Enabled||!options.Value.DiagnosticConfigurationValid||!options.Value.EnableSensorDiagnosticSync)return;
         var endpoint=Endpoint(gateway.Value.BackendUrl);
-        var key=gateway.Value.KioskSecret.Trim();
-        if(endpoint is null||key.Length==0||key.Length>4096||key.Any(char.IsControl))return;
+        var key=gateway.Value.KioskSecret?.Trim();
+        if(endpoint is null||string.IsNullOrEmpty(key)||key.Length>4096||key.Any(char.IsControl))return;
         (long Boot,long Sequence)? sent=null;
         using var timer=new PeriodicTimer(TimeSpan.FromMilliseconds(500));
         while(await timer.WaitForNextTickAsync(ct))
