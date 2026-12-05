@@ -128,6 +128,12 @@ try
     if (builder.Configuration.GetValue<bool>("WaterBench:Enabled"))
     {
         builder.Services.AddHostedService<WaterBenchWorker>();
+        if(builder.Configuration.GetValue<bool>("WaterBench:EnableSensorDiagnosticSync"))
+        {
+            builder.Services.AddHttpClient("water-bench-sensor-sync",c=>{c.Timeout=TimeSpan.FromSeconds(2);c.MaxResponseContentBufferSize=4096;})
+                .ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false});
+            builder.Services.AddHostedService<BackendSensorDiagnosticWorker>();
+        }
         builder.Services.AddHostedService<BenchScheduleWorker>();
         if(builder.Configuration.GetValue<bool>("WaterBench:EnableBatchSync"))
         {
