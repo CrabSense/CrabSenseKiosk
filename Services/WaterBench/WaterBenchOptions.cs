@@ -5,6 +5,7 @@ public sealed class WaterBenchOptions
     public const string SectionName = "WaterBench";
     public bool Enabled { get; set; }
     public bool SensorDiagnosticsOnly { get; set; }
+    public bool EnableSensorDiagnosticSync { get; set; }
     public string SensorPeerMac { get; set; } = "";
     internal bool DiagnosticConfigurationValid => SensorDiagnosticsOnly && !EnableSupervisedControl && !UseBackendSchedule && !EnableBatchSync && !EnableMediaSync && !EnableNh3EvidenceSync && WireProtocol.HardwareId(SensorPeerMac);
     public bool EnableSupervisedControl { get; set; }

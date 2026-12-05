@@ -54,6 +54,12 @@ internal sealed class SensorDiagnosticCache
         catch(Exception ex) when(ex is JsonException or FormatException or InvalidOperationException or KeyNotFoundException or OverflowException or ArgumentException)
         {_valid=false;}
     }
+    internal SensorDiagnosticUpload? Upload(long now,DateTimeOffset utc,Guid station,string peer)
+    {
+        long age=now-_received+_age;
+        return _valid&&age>=0&&age<MaxAge&&station!=Guid.Empty
+            ?new(1,station,peer.ToLowerInvariant(),_boot,_seq,(int)age,utc,_phMv,_tdsMv,_rtd,_fault,false):null;
+    }
     internal object Snapshot(long now)
     {
         long age=now-_received+_age;
