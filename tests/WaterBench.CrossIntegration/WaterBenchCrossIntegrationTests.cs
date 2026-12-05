@@ -67,6 +67,7 @@ public sealed class WaterBenchCrossIntegrationTests
         var manager=User(UserRole.FarmManager,"ci_manager");var staff=User(UserRole.FarmStaff,"ci_staff");
         var system=User(UserRole.SystemAdministrator,"ci_system");
         db.AddRange(area,other,admin,outsider,manager,staff,system);await db.SaveChangesAsync();
+        manager.OwningFarmAdministratorId=admin.Id;staff.OwningFarmAdministratorId=admin.Id;
         db.FarmManagerAssignments.Add(new(){ManagerUserId=manager.Id,FarmingAreaId=area.Id,AssignedByUserId=admin.Id});
         db.FarmStaffAssignments.Add(new(){StaffUserId=staff.Id,ManagerUserId=manager.Id,FarmingAreaId=area.Id,AssignedByUserId=admin.Id});
         var kiosk=new FarmKiosk{Code="KIOSK-991",FarmingAreaId=area.Id,Status="Online"};
