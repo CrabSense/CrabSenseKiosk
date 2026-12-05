@@ -447,6 +447,7 @@ public sealed class WaterBenchSession
     }
     internal void ResetSensorDiagnostics(){lock(_gate)_sensorDiagnostic.Reset();}
     public object SensorDiagnostics(){lock(_gate)return _sensorDiagnostic.Snapshot(NowMs);}
+    internal SensorDiagnosticUpload? DiagnosticUpload(){lock(_gate)return _options.DiagnosticConfigurationValid&&_options.EnableSensorDiagnosticSync?_sensorDiagnostic.Upload(NowMs,DateTimeOffset.UtcNow,_options.BackendStationId,_options.SensorPeerMac):null;}
     public object Snapshot()
     {
         lock(_gate)return new {
