@@ -7,6 +7,7 @@
     <IsTestProject>true</IsTestProject>
     <!-- Reuse Kiosk's existing friend assembly contract; separate test project/output. -->
     <AssemblyName>CrabSenseKiosk.Tests</AssemblyName>
+    <DefineConstants Condition="'$(EnableSensorDiagnosticIntegration)' == 'true'">$(DefineConstants);P6_SENSOR_DIAGNOSTICS</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
