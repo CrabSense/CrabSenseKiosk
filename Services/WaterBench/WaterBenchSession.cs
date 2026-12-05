@@ -14,6 +14,7 @@ public sealed class WaterBenchSession
     private readonly WaterBenchOptions _options;
     private readonly EvidenceSpool _spool;
     private readonly CameraReceiver _camera = new();
+    private readonly SensorDiagnosticCache _sensorDiagnostic = new();
     private readonly Dictionary<uint,ImageLink> _links = new();
     private readonly Dictionary<uint,ReceivedFrame> _frames = new();
     private readonly Dictionary<uint,(string MediaId,string Analyte)> _saved = new();
@@ -223,6 +224,12 @@ public sealed class WaterBenchSession
     {
         lock(_gate)
         {
+            if(_options.SensorDiagnosticsOnly)
+            {
+                if(master&&_options.DiagnosticConfigurationValid&&line.StartsWith("SENSOR DIAG ",StringComparison.Ordinal))
+                    _sensorDiagnostic.Feed(line,_options.SensorPeerMac,NowMs);
+                return;
+            }
             try { Handle(master,line); }
             catch(Exception ex) when (ex is FormatException or JsonException or InvalidOperationException or KeyNotFoundException or OverflowException or IOException or ArgumentException or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException or UnauthorizedAccessException)
             { Fault("invalid_or_unstored_wire_evidence"); }
@@ -438,6 +445,8 @@ public sealed class WaterBenchSession
         string mediaId=_spool.Frame(frame,link,identity);
         _saved.Add(id,(mediaId,link.Analyte));_links.Remove(id);_frames.Remove(id);
     }
+    internal void ResetSensorDiagnostics(){lock(_gate)_sensorDiagnostic.Reset();}
+    public object SensorDiagnostics(){lock(_gate)return _sensorDiagnostic.Snapshot(NowMs);}
     public object Snapshot()
     {
         lock(_gate)return new {
@@ -445,6 +454,7 @@ public sealed class WaterBenchSession
             identified=Identified,recoveryRequired=_fault,error=_error,recoveryReadiness=RecoveryReadinessLocked(),
             startupInspectionRequired=true,historicalBatchRecoveryFailed=_historicalRecoveryFailed,recoveredBatches=_recoveredBatches,spoolCapacity=_spool.HasCapacity,
             master=_master,slave=_slave,batch=_batch,clean=_clean,nh3Sample=_sample,
+            sensorDiagnosticsOnly=_options.SensorDiagnosticsOnly,sensorDiagnostics=_options.SensorDiagnosticsOnly?_sensorDiagnostic.Snapshot(NowMs):null,
             cleaningRunId=_cleanJournal?.RunId,cleaningJournalState=_cleanJournal?.State,physicalCleaningVerified=false,
             telemetry=_telemetry is null?null:new Dictionary<string,string>(_telemetry),telemetryReceivedAt=_telemetryAt,
             activeBatch=_activeBatch,startPending=_startPending,gatewayBootId=_boot,gatewayReady=_boot is not null&&!_fault,pendingCommandId=_pending?.Id,clockObservation=_clock,scheduleReadiness=ReadinessLocked(),savedCaptureIds=_saved.Keys.ToArray(),clockBasis="kiosk_receipt_not_exposure",

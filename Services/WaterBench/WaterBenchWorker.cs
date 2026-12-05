@@ -16,6 +16,22 @@ public sealed class WaterBenchWorker : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         if(!_options.Enabled)return;
+        if(_options.SensorDiagnosticsOnly)
+        {
+            if(!_options.DiagnosticConfigurationValid||string.IsNullOrWhiteSpace(_options.MasterPort))
+            {_log.LogError("Invalid read-only sensor diagnostics configuration.");return;}
+            _session.ResetSensorDiagnostics();
+            try
+            {
+                using var port=Port(_options.MasterPort);port.Open();
+                // Dedicated raw sensor firmware: no writes, inventory, handshake, sync or commands.
+                await Task.Run(()=>Read(port,true,ct),ct);
+            }
+            catch(OperationCanceledException) when(ct.IsCancellationRequested){}
+            catch(Exception ex){_log.LogError("Sensor diagnostics serial ended: {Type}",ex.GetType().Name);}
+            finally{_session.ResetSensorDiagnostics();}
+            return;
+        }
         if(string.IsNullOrWhiteSpace(_options.MasterPort)||string.IsNullOrWhiteSpace(_options.SlavePort)||
             string.Equals(_options.MasterPort,_options.SlavePort,StringComparison.OrdinalIgnoreCase)||
             !WireProtocol.HardwareId(_options.MasterHardwareId)||!WireProtocol.HardwareId(_options.SlaveHardwareId)||

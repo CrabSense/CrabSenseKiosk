@@ -27,6 +27,13 @@ public sealed class WaterBenchController : ControllerBase
     }
     [HttpGet("status")]
     public IActionResult Status()=>Allowed()?Ok(_session.Snapshot()):Unauthorized();
+    [HttpGet("sensor-diagnostics")]
+    public IActionResult SensorDiagnostics()
+    {
+        if(!Allowed())return Unauthorized();
+        Response.Headers.CacheControl="no-store";
+        return _options.DiagnosticConfigurationValid?Ok(_session.SensorDiagnostics()):Conflict(new{message="Read-only sensor diagnostics disabled."});
+    }
     [HttpGet("sync/status")]
     public IActionResult SyncStatus()
     {
