@@ -154,7 +154,12 @@ public sealed class WaterBenchSession
             try{_wifiSlaveWrite("capture "+id.ToString(System.Globalization.CultureInfo.InvariantCulture));}
             catch{_wifiProbe=null;throw;}
         }
-        try{return await completion.Task.WaitAsync(TimeSpan.FromSeconds(35),ct);}
+        try
+        {
+            var frame=await completion.Task.WaitAsync(TimeSpan.FromSeconds(35),ct);
+            CameraProbeQuality.Validate(frame);
+            return frame;
+        }
         finally
         {
             lock(_gate){_wifiProbeCamera.Reset();_wifiProbe=null;}
