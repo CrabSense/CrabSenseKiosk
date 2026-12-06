@@ -87,12 +87,12 @@ public sealed class WaterBenchSession
                 physicalCompletionConfirmed=false });
         }
     }
-    internal void Disconnected()
+    internal void Disconnected(bool commissioningPeerLoss=false)
     {
         lock(_gate)
         {
-            if (_activeBatch is not null || (_write is not null && (_options.EnableSupervisedControl || _wifiSlaveWrite is null))) { _fault=true; _error="connection_lost_inspect_before_restart"; }
-            else if(_wifiSlaveWrite is not null && !_options.EnableSupervisedControl && !_historicalRecoveryFailed &&
+            if (_activeBatch is not null || (_write is not null && (!commissioningPeerLoss || _options.EnableSupervisedControl || _wifiSlaveWrite is null))) { _fault=true; _error="connection_lost_inspect_before_restart"; }
+            else if(commissioningPeerLoss && _wifiSlaveWrite is not null && !_options.EnableSupervisedControl && !_historicalRecoveryFailed &&
                 (!_fault || _error is "gateway_handshake_timeout" or "gateway_handshake_transport" or "gateway_boot_sequence_or_clock_changed" or "connection_lost_inspect_before_restart"))
             { _fault=false; _error=null; }
             InterruptCleaning("disconnect");InterruptTimeline("disconnect");
@@ -100,7 +100,7 @@ public sealed class WaterBenchSession
             _wifiProbe?.Completion.TrySetException(new IOException("WaterBench connection closed."));
             _wifiProbeCamera.Reset(); _wifiSlaveWrite=null;
             _sensorDiagnostic.Reset();
-            _wifiMasterPongAtMs=_wifiSlavePongAtMs=0;
+            if(!commissioningPeerLoss) _wifiMasterPongAtMs=_wifiSlavePongAtMs=0;
             _write=null; _master=_slave=null; _boot=null; _clock=null;
             _batchAtMs=_cleanAtMs=_telemetryAtMs=0;_helloNonce=Guid.Empty;_camera.Reset(); _links.Clear(); _frames.Clear(); _saved.Clear();
             BestEffort("connection_closed",new { reason=_error,recoveryRequired=_fault,physicalCompletionConfirmed=false });

@@ -48,6 +48,32 @@ public class WaterBenchWifiReaderTests
         }
         finally { if(Directory.Exists(root))Directory.Delete(root,true); }
     }
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CommissioningPeerLossPreservesSurvivorAndDisablesCommands(bool masterLost)
+    {
+        var root=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"));
+        try
+        {
+            var options=new WaterBenchOptions{Enabled=true,WifiListenAddress="127.0.0.1",
+                MasterHardwareId="111111111111",SlaveHardwareId="222222222222",EnableIndependentWifiHeartbeat=true};
+            var session=new WaterBenchSession(options,new EvidenceSpool(root,1048576,100));
+            var writes=new List<string>();
+            session.Connected(writes.Add,writes.Add);
+            session.ObserveWifiPong(true); session.ObserveWifiPong(false);
+            session.Disconnected(commissioningPeerLoss:true);
+            session.CommissioningPeerOffline(masterLost);
+            var partial=JsonSerializer.SerializeToElement(session.WifiHeartbeatPeers());
+            Assert.Equal(!masterLost,partial.GetProperty("masterOnline").GetBoolean());
+            Assert.Equal(masterLost,partial.GetProperty("slaveOnline").GetBoolean());
+            session.Connected(writes.Add,writes.Add);
+            Assert.False(JsonSerializer.SerializeToElement(session.Snapshot()).GetProperty("recoveryRequired").GetBoolean());
+            Assert.False(session.TryCommand(new(Guid.NewGuid(),"manual",Mask:7),out _));
+            Assert.Empty(writes);
+        }
+        finally { if(Directory.Exists(root))Directory.Delete(root,true); }
+    }
     private sealed class InterruptingStream:MemoryStream
     {
         private int calls;
