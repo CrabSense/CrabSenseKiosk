@@ -84,3 +84,7 @@ water-bench-spool/
 
 # Anh khung ray cho gui
 rail-spool/
+
+waterbench-start.local.json
+*.pfx
+*.p12

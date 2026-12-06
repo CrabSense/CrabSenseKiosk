@@ -45,6 +45,7 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
                     try { candidate = await AcceptAsync(listener, certificate, pairDeadline.Token); }
                     catch (OperationCanceledException) when (!stopping.IsCancellationRequested)
                     {
+                        log.LogWarning("WaterBench pairing timed out; authenticated peer(s): {Roles}", string.Join(",",peers.Keys.Select(m=>m?"master":"slave")));
                         foreach (var unpaired in peers.Values) unpaired.Dispose();
                         peers.Clear();
                         continue;
@@ -68,7 +69,11 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
                     slave.Send("WB READY");
                     master.Send("inventory");
                     slave.Send("inventory");
-                    await Task.WhenAny(workers);
+                    var ended = await Task.WhenAny(workers);
+                    var role = ended == workers[0] ? "master" : ended == workers[1] ? "slave" : "maintenance";
+                    if (!stopping.IsCancellationRequested)
+                        log.LogWarning("WaterBench worker ended: {Role}; {Reason}",role,ended.Exception?.GetBaseException().Message ?? ended.Status.ToString());
+                    await ended;
                 }
                 finally
                 {
@@ -76,7 +81,9 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
                     // Closing both peers also interrupts an outstanding TLS write.
                     master.Dispose();
                     slave.Dispose();
-                    await Task.WhenAll(workers);
+                    try { await Task.WhenAll(workers); }
+                    catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or TimeoutException or ObjectDisposedException)
+                    { /* The first terminating worker was logged above; cleanup must not replace it. */ }
                 }
             }
             finally
@@ -100,6 +107,7 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
     private async Task<WifiPeer?> AcceptAsync(TcpListener listener, X509Certificate2 certificate, CancellationToken ct)
     {
         var tcp = await listener.AcceptTcpClientAsync(ct);
+        var remote=tcp.Client.RemoteEndPoint;
         var tls = new SslStream(tcp.GetStream());
         WifiPeer? peer = null;
         try
@@ -121,7 +129,7 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
         catch (Exception ex) when (ex is IOException or System.Security.Authentication.AuthenticationException ||
                                    ex is OperationCanceledException && !ct.IsCancellationRequested)
         {
-            log.LogWarning("Rejected WaterBench TLS connection: {Type}", ex.GetType().Name);
+            log.LogWarning("Rejected WaterBench TLS connection from {Peer}: {Type}; {Reason}",remote,ex.GetType().Name,ex.Message);
             return null;
         }
         finally
@@ -162,6 +170,12 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
             if (++ticks % 4 != 0) continue;
             master.Send("WB PING");
             slave.Send("WB PING");
+            // Read-only inventory requests are safe to retry; never replay a control command.
+            if (ticks % 12 == 0)
+            {
+                if (session.NeedsWifiInventory(true)) master.Send("inventory");
+                if (session.NeedsWifiInventory(false)) slave.Send("inventory");
+            }
         }
     }
 
@@ -181,21 +195,23 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
                     tls.WriteAsync(Encoding.ASCII.GetBytes(line + "\n"), timeout.Token).AsTask().GetAwaiter().GetResult();
                     tls.Flush();
                 }
-                catch (OperationCanceledException) { throw new TimeoutException("WaterBench TLS write deadline expired."); }
+                catch (OperationCanceledException ex) { throw new TimeoutException($"WaterBench {(master?"master":"slave")} TLS write deadline expired.",ex); }
+                catch (Exception ex) when(ex is IOException or SocketException or ObjectDisposedException)
+                { throw new IOException($"WaterBench {(master?"master":"slave")} TLS write failed: {ex.Message}",ex); }
             }
         }
 
         public void Dispose() { tcp.Dispose(); tls.Dispose(); }
     }
 
-    private sealed class WifiLineReader(SslStream stream)
+    internal sealed class WifiLineReader(Stream stream)
     {
         private readonly byte[] buffer = new byte[1024];
         private int offset, count;
+        private readonly StringBuilder line = new();
 
         public async Task<string> ReadAsync(int limit, CancellationToken ct)
         {
-            var line = new StringBuilder();
             while (true)
             {
                 if (offset == count)
@@ -205,7 +221,7 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
                     if (count == 0) throw new IOException("WaterBench TLS peer closed the stream.");
                 }
                 var value = buffer[offset++];
-                if (value == '\n') return line.ToString();
+                if (value == '\n') { var complete=line.ToString(); line.Clear(); return complete; }
                 if (value == '\r') continue;
                 if (value is < 32 or > 126 || line.Length >= limit)
                     throw new IOException("Malformed or oversized WaterBench TLS line.");
