@@ -123,7 +123,7 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
             {
                 if (!peers.TryGetValue(peer.Master,out var current) || current != peer) return;
                 peers.Remove(peer.Master);
-                if(paired) { paired=false; session.Disconnected(); }
+                if(paired) { paired=false; session.Disconnected(commissioningPeerLoss:true); }
                 session.CommissioningPeerOffline(peer.Master);
             }
         }
@@ -212,7 +212,7 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
         }
         finally
         {
-            lock(gate) { foreach(var peer in peers.Values) peer.Dispose(); }
+            lock(gate) { foreach(var peer in peers.Values.ToArray()) peer.Dispose(); }
             try { await Task.WhenAll(workers.Append(maintenance)); }
             catch(OperationCanceledException) when(stopping.IsCancellationRequested) {}
         }
