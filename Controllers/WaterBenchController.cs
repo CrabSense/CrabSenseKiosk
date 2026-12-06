@@ -27,6 +27,19 @@ public sealed class WaterBenchController : ControllerBase
     }
     [HttpGet("status")]
     public IActionResult Status()=>Allowed()?Ok(_session.Snapshot()):Unauthorized();
+    [HttpPost("wifi/camera-probe")]
+    public async Task<IActionResult> WifiCameraProbe(CancellationToken ct)
+    {
+        if(!Allowed())return Unauthorized();
+        Response.Headers.CacheControl="no-store";
+        try
+        {
+            var frame=await _session.ProbeWifiCameraAsync(ct);
+            return File(frame.Bytes,"image/jpeg");
+        }
+        catch(Exception ex) when(ex is InvalidOperationException or IOException or TimeoutException)
+        {return Conflict(new{message=ex.Message});}
+    }
     [HttpGet("sensor-diagnostics")]
     public IActionResult SensorDiagnostics()
     {

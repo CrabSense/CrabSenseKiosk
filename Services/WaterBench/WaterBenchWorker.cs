@@ -16,6 +16,22 @@ public sealed class WaterBenchWorker : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         if(!_options.Enabled)return;
+        if(!string.IsNullOrWhiteSpace(_options.WifiListenAddress))
+        {
+            if(_options.SensorDiagnosticsOnly)
+            {
+                _log.LogError("The WaterBench Wi-Fi transport requires the normal gateway mode.");
+                return;
+            }
+            while(!ct.IsCancellationRequested)
+            {
+                await new WaterBenchWifiTransport(_options,_session,_log).RunAsync(ct);
+                if(ct.IsCancellationRequested)break;
+                try{await Task.Delay(TimeSpan.FromSeconds(1),ct);}
+                catch(OperationCanceledException){break;}
+            }
+            return;
+        }
         if(_options.SensorDiagnosticsOnly)
         {
             if(!_options.DiagnosticConfigurationValid||string.IsNullOrWhiteSpace(_options.MasterPort))

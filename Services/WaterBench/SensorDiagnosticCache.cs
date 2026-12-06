@@ -12,7 +12,8 @@ internal sealed class SensorDiagnosticCache
     private int _age;
     private int? _phMv,_tdsMv,_rtd,_fault;
     private bool _valid;
-    internal void Reset(){_retired.Clear();_boot=_seq=0;_valid=false;}
+    private long _uploadedAt;
+    internal void Reset(){_retired.Clear();_boot=_seq=0;_valid=false;_uploadedAt=0;}
     private static int? Read(JsonElement e,string key,int max)
     {
         var v=e.GetProperty(key);
@@ -59,6 +60,13 @@ internal sealed class SensorDiagnosticCache
         long age=now-_received+_age;
         return _valid&&age>=0&&age<MaxAge&&station!=Guid.Empty
             ?new(1,station,peer.ToLowerInvariant(),_boot,_seq,(int)age,utc,_phMv,_tdsMv,_rtd,_fault,false):null;
+    }
+    internal SensorDiagnosticUpload? UploadDue(long now,DateTimeOffset utc,Guid station,string peer)
+    {
+        if(!_valid||(_uploadedAt!=0&&now-_uploadedAt<MaxAge/2))return null;
+        var sample=Upload(now,utc,station,peer);
+        if(sample is not null)_uploadedAt=now;
+        return sample;
     }
     internal object Snapshot(long now)
     {

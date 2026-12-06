@@ -19,7 +19,7 @@ internal static class WireProtocol
             e.GetProperty("role").GetString() != role || e.GetProperty("board").GetString() != board ||
             e.GetProperty("hardwareId").GetString() != expected || !HardwareId(expected)) return false;
         var ports = e.GetProperty("ports").EnumerateArray().ToArray();
-        if (ports.Length != (master ? 21 : 11) ||
+        if (ports.Length != (master ? 19 : 13) ||
             ports.Select(p => p.GetProperty("portId").GetString()).Distinct().Count() != ports.Length) return false;
         var reserve = master ? "reserve-vial-drain" : "reserve-dosing";
         return ports.All(p => p.GetProperty("discovery").GetString() == "declared" && !p.GetProperty("remoteControl").GetBoolean())

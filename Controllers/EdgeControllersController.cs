@@ -59,6 +59,48 @@ public sealed class EdgeControllersController : ControllerBase
         });
     }
 
+    [HttpPost("/api/controllers/inventory")]
+    [RequestSizeLimit(16384)]
+    public async Task<IActionResult> Inventory(CancellationToken ct)
+    {
+        var deviceKey = Request.Headers["X-Device-Key"].ToString().Trim();
+        if (deviceKey.Length is < 32 or > 256 || string.IsNullOrWhiteSpace(_options.KioskSecret) || string.IsNullOrWhiteSpace(_options.BackendUrl))
+        {
+            _logger.LogWarning("Water inventory was not forwarded. Device key length is {Length}. Value {Value}.", deviceKey.Length, deviceKey.Length < 32 ? deviceKey : "");
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { ok = false, error = "Cloud inventory unavailable." });
+        }
+        using var reader = new StreamReader(Request.Body);
+        var body = await reader.ReadToEndAsync(ct);
+        if (body.Length is < 2 or > 16384) return BadRequest(new { ok = false, error = "Inventory payload is invalid." });
+        try
+        {
+            var client = _http.CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(8);
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{_options.BackendUrl.TrimEnd('/')}/api/iot/controllers/water-inventory")
+            {
+                Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
+            };
+            request.Headers.TryAddWithoutValidation("X-Device-Key", deviceKey);
+            using var response = await client.SendAsync(request, ct);
+            if (response.StatusCode != System.Net.HttpStatusCode.OK)
+            {
+                var detail = await response.Content.ReadAsStringAsync(ct);
+                if (detail.Length > 180) detail = detail[..180];
+                _logger.LogWarning("Water inventory rejected: {Status} {Detail}", (int)response.StatusCode, detail);
+            }
+            if (response.StatusCode == System.Net.HttpStatusCode.OK)
+                return Ok(new { ok = true });
+            if ((int)response.StatusCode is 400 or 401 or 404 or 409)
+                return StatusCode((int)response.StatusCode, new { ok = false });
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { ok = false, error = "Cloud inventory unavailable." });
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            _logger.LogWarning(ex, "BE water inventory unavailable.");
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { ok = false, error = "Cloud inventory unavailable." });
+        }
+    }
+
     private async Task<BeRegister?> ReportAsync(string code, RegisterBody body, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(_options.KioskSecret) || string.IsNullOrWhiteSpace(_options.BackendUrl))

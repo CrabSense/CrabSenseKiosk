@@ -14,7 +14,7 @@ public sealed class BenchRecoveryTests:IDisposable
     {
         foreach(bool master in new[]{true,false})
         {
-            var ports=Enumerable.Range(0,master?21:11).Select(i=>new{
+            var ports=Enumerable.Range(0,master?19:13).Select(i=>new{
                 portId=i==0?(master?"reserve-vial-drain":"reserve-dosing"):"port-"+i,
                 discovery="declared",remoteControl=false,assigned=i!=0});
             s.Feed(master,"INVENTORY "+JsonSerializer.Serialize(new{schemaVersion=1,revision=2,
@@ -36,6 +36,51 @@ public sealed class BenchRecoveryTests:IDisposable
         s.Maintain();var hello=writes.Last();Assert.StartsWith("gw hello ",hello);
         s.Feed(true,"GW HELLO "+JsonSerializer.Serialize(new{version=1,nonce=hello["gw hello ".Length..],
             boot_id="0123456789abcdef",last_seq=0,uptime_ms=100}));
+    }
+    [Fact]
+    public void WifiHeartbeatFollowsLivePongsWithoutGatewayHandshake()
+    {
+        _options.EnableSupervisedControl=false;
+        var session=new WaterBenchSession(_options,Open());
+        session.Connected(_=>{},_=>{});
+        Assert.Null(session.WifiHeartbeatPeers());
+        session.ObserveWifiPong(true);
+        Assert.Null(session.WifiHeartbeatPeers());
+        session.ObserveWifiPong(false);
+        var peers=JsonSerializer.SerializeToElement(session.WifiHeartbeatPeers());
+        Assert.Equal(_options.MasterHardwareId,peers.GetProperty("masterHardwareId").GetString());
+        Assert.Equal(_options.SlaveHardwareId,peers.GetProperty("slaveHardwareId").GetString());
+        session.Disconnected();
+        Assert.Null(session.WifiHeartbeatPeers());
+    }
+    [Fact]
+    public void WifiRawDiagnosticsRequireIdentifiedSlaveAndExpireOnDisconnect()
+    {
+        _options.EnableSupervisedControl=false;
+        _options.EnableSensorDiagnosticSync=true;
+        _options.WifiListenAddress="127.0.0.1";
+        _options.BackendStationId=Guid.NewGuid();
+        var session=new WaterBenchSession(_options,Open());
+        session.Connected(_=>{},_=>{});
+        const string diagnostic="""
+            SENSOR DIAG {"schema":1,"source":"slave_adc1","calibrated":false,"peer":"000000000002","boot":5,"sequence":7,"age_ms":0,"ph_pin_mv":1400,"tds_pin_mv":110,"rtd_raw":null,"rtd_fault":null,"ph":null,"tds_ppm":null,"temperature_c":null}
+            """;
+        session.Feed(false,diagnostic);
+        Assert.Null(session.DiagnosticUpload());
+        Identify(session);
+        session.Feed(true,diagnostic);
+        Assert.Null(session.DiagnosticUpload());
+        session.Feed(false,diagnostic.Replace("000000000002","000000000099"));
+        Assert.Null(session.DiagnosticUpload());
+        session.Feed(false,diagnostic);
+        var sample=Assert.IsType<SensorDiagnosticUpload>(session.DiagnosticUpload());
+        Assert.Equal(_options.BackendStationId,sample.StationId);
+        Assert.Equal(1400,sample.PhPinMv);
+        Assert.Equal(110,sample.TdsPinMv);
+        Assert.Null(sample.RtdRaw);
+        Assert.False(sample.Calibrated);
+        session.Disconnected();
+        Assert.Null(session.DiagnosticUpload());
     }
     [Fact]
     public void EveryRestartRequiresFreshLocalInspectionAndNeverReplays()

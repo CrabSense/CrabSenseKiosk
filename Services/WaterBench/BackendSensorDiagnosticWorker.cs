@@ -20,14 +20,11 @@ public sealed class BackendSensorDiagnosticWorker(IHttpClientFactory clients,IOp
         var endpoint=Endpoint(gateway.Value.BackendUrl);
         var key=gateway.Value.KioskSecret?.Trim();
         if(endpoint is null||string.IsNullOrEmpty(key)||key.Length>4096||key.Any(char.IsControl))return;
-        (long Boot,long Sequence)? sent=null;
         using var timer=new PeriodicTimer(TimeSpan.FromMilliseconds(500));
         while(await timer.WaitForNextTickAsync(ct))
         {
             var sample=session.DiagnosticUpload();
-            if(sample is null||sent==(sample.Boot,sample.Sequence))continue;
-            // No historical retry: each sequence is attempted once, and never spooled.
-            sent=(sample.Boot,sample.Sequence);
+            if(sample is null)continue;
             try
             {
                 using var client=clients.CreateClient("water-bench-sensor-sync");

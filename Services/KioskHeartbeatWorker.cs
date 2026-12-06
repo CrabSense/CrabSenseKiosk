@@ -3,12 +3,13 @@ using System.Net.NetworkInformation;
 using System.Net.Http.Json;
 using System.Net.Sockets;
 using Microsoft.Extensions.Options;
+using CrabSenseKiosk.Services.WaterBench;
 
 namespace CrabSenseKiosk.Services;
 
 // 2026-12-03 13:45 (+07): heartbeat tự lấy IP LAN hiện tại của máy Kiosk; IP khai trong cấu hình chỉ được dùng khi còn là địa chỉ của máy này (trước đây đổi Wi-Fi vẫn báo IP cũ).
 // A kiosk heartbeat proves gateway-to-cloud reachability, not camera/ESP32 health.
-public sealed class KioskHeartbeatWorker(IHttpClientFactory clients,IOptions<EdgeGatewayOptions> options,ILogger<KioskHeartbeatWorker> logger,KioskMonitoringMetrics? metrics=null):BackgroundService
+public sealed class KioskHeartbeatWorker(IHttpClientFactory clients,IOptions<EdgeGatewayOptions> options,ILogger<KioskHeartbeatWorker> logger,KioskMonitoringMetrics? metrics=null,WaterBenchSession? waterBenchSession=null):BackgroundService
 {
     private readonly EdgeGatewayOptions settings=options.Value;
     /// <summary>
@@ -65,7 +66,7 @@ public sealed class KioskHeartbeatWorker(IHttpClientFactory clients,IOptions<Edg
         client.Timeout=TimeSpan.FromSeconds(8);
         using var req=new HttpRequestMessage(HttpMethod.Post,endpoint);
         req.Headers.Add("X-Kiosk-Key",settings.KioskSecret.Trim());
-        req.Content=JsonContent.Create(new {lanIp=LanIp(settings.KioskLanIp,endpoint)});
+        req.Content=JsonContent.Create(new {lanIp=LanIp(settings.KioskLanIp,endpoint),waterBench=waterBenchSession?.WifiHeartbeatPeers()});
         using var res=await client.SendAsync(req,ct);
         return res.StatusCode;
     }

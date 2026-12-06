@@ -14,6 +14,10 @@ public sealed class WaterBenchSession
     private readonly WaterBenchOptions _options;
     private readonly EvidenceSpool _spool;
     private readonly CameraReceiver _camera = new();
+    private readonly CameraReceiver _wifiProbeCamera = new();
+    private Action<string>? _wifiSlaveWrite;
+    private long _wifiMasterPongAtMs, _wifiSlavePongAtMs;
+    private (uint Id, TaskCompletionSource<ReceivedFrame> Completion)? _wifiProbe;
     private readonly SensorDiagnosticCache _sensorDiagnostic = new();
     private readonly Dictionary<uint,ImageLink> _links = new();
     private readonly Dictionary<uint,ReceivedFrame> _frames = new();
@@ -64,12 +68,15 @@ public sealed class WaterBenchSession
     internal void StageAudits(){lock(_gate)_spool.StageAudits(_options.BackendStationId);}
     public object SyncStatus()=>SyncQueue.Snapshot(_options.Enabled&&_options.EnableBatchSync,_options.EnableMediaSync,_options.EnableNh3EvidenceSync);
 
-    internal void Connected(Action<string> write)
+    internal void Connected(Action<string> write, Action<string>? wifiSlaveWrite=null)
     {
         lock(_gate)
         {
             InterruptCleaning("connection_replaced");InterruptTimeline("connection_replaced");EndUnknown("connection_replaced");
             _cleanJournal=null;
+            _sensorDiagnostic.Reset();
+            _wifiSlaveWrite=wifiSlaveWrite;
+            _wifiMasterPongAtMs=_wifiSlavePongAtMs=0;
             _connection=Guid.NewGuid(); _write=write; _timeline=null;_nh3SampleEvent=_nh3ImageEvent=null;
             _master=_slave=_batch=_clean=_sample=null; _telemetry=null; _telemetryAt=null;
             _activeBatch=null; _startPending=false; _boot=null; _clock=null; _helloNonce=Guid.Empty; _pending=null; _lastSequence=0; _batchAtMs=_cleanAtMs=_telemetryAtMs=0; _sessions.Clear(); _links.Clear(); _frames.Clear(); _saved.Clear(); _camera.Reset();
@@ -87,9 +94,61 @@ public sealed class WaterBenchSession
             if (_activeBatch is not null || _write is not null) { _fault=true; _error="connection_lost_inspect_before_restart"; }
             InterruptCleaning("disconnect");InterruptTimeline("disconnect");
             EndUnknown("disconnect");
+            _wifiProbe?.Completion.TrySetException(new IOException("WaterBench connection closed."));
+            _wifiProbeCamera.Reset(); _wifiSlaveWrite=null;
+            _sensorDiagnostic.Reset();
+            _wifiMasterPongAtMs=_wifiSlavePongAtMs=0;
             _write=null; _master=_slave=null; _boot=null; _clock=null;
             _batchAtMs=_cleanAtMs=_telemetryAtMs=0;_helloNonce=Guid.Empty;_camera.Reset(); _links.Clear(); _frames.Clear(); _saved.Clear();
             BestEffort("connection_closed",new { reason=_error,recoveryRequired=_fault,physicalCompletionConfirmed=false });
+        }
+    }
+
+    internal void ObserveWifiPong(bool master)
+    {
+        lock (_gate)
+        {
+            if (_wifiSlaveWrite is null) return;
+            if (master) _wifiMasterPongAtMs=NowMs;
+            else _wifiSlavePongAtMs=NowMs;
+        }
+    }
+
+    internal object? WifiHeartbeatPeers()
+    {
+        lock (_gate)
+        {
+            var now=NowMs;
+            // Live TLS pongs are the link signal. Inventory and the gateway
+            // command handshake are separate and must not hide a connected board.
+            if (_wifiSlaveWrite is null ||
+                _wifiMasterPongAtMs==0 || _wifiSlavePongAtMs==0 ||
+                now-_wifiMasterPongAtMs>3000 || now-_wifiSlavePongAtMs>3000)
+                return null;
+            return new { masterHardwareId=_options.MasterHardwareId, slaveHardwareId=_options.SlaveHardwareId };
+        }
+    }
+
+    internal async Task<ReceivedFrame> ProbeWifiCameraAsync(CancellationToken ct)
+    {
+        var completion=new TaskCompletionSource<ReceivedFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock(_gate)
+        {
+            if(!Identified||_fault||_options.EnableSupervisedControl||_wifiSlaveWrite is null||
+                _activeBatch is not null||_wifiProbe is not null||
+                _master!.Value.GetProperty("outputsEnabled").GetBoolean()||
+                _slave!.Value.GetProperty("outputsEnabled").GetBoolean()||
+                !_slave.Value.GetProperty("cameraSupported").GetBoolean())
+                throw new InvalidOperationException("Camera probe requires an idle Wi-Fi session with both outputs disabled.");
+            uint id=(uint)System.Security.Cryptography.RandomNumberGenerator.GetInt32(60000,65536);
+            _wifiProbe=(id,completion);
+            try{_wifiSlaveWrite("capture "+id.ToString(System.Globalization.CultureInfo.InvariantCulture));}
+            catch{_wifiProbe=null;throw;}
+        }
+        try{return await completion.Task.WaitAsync(TimeSpan.FromSeconds(35),ct);}
+        finally
+        {
+            lock(_gate){_wifiProbeCamera.Reset();_wifiProbe=null;}
         }
     }
     private void Store(string kind,object value) => _spool.Event(new {
@@ -121,6 +180,7 @@ public sealed class WaterBenchSession
     }
     private void Fault(string error)
     {
+        if(_options.WifiSensorDiagnostics)_sensorDiagnostic.Reset();
         // CLEAN FAULT is immediately followed by structured CLEAN STATUS.
         if(error!="firmware_clean_fault")InterruptCleaning(error);
         // Firmware fault line is followed by a structured terminal status.
@@ -230,7 +290,29 @@ public sealed class WaterBenchSession
                     _sensorDiagnostic.Feed(line,_options.SensorPeerMac,NowMs);
                 return;
             }
-            try { Handle(master,line); }
+            if(line.StartsWith("SENSOR DIAG ",StringComparison.Ordinal))
+            {
+                if(!master&&_options.WifiSensorDiagnostics&&_options.DiagnosticConfigurationValid&&
+                    _wifiSlaveWrite is not null&&Identified&&!_fault)
+                    _sensorDiagnostic.Feed(line,_options.DiagnosticPeer,NowMs);
+                return;
+            }
+            try
+            {
+                if(!master&&!_options.EnableSupervisedControl&&_wifiSlaveWrite is not null&&
+                    line.StartsWith("CAM ",StringComparison.Ordinal))
+                {
+                    var parts=line.Split(' ',4);
+                    if(_wifiProbe is { } probe&&parts.Length>=3&&uint.TryParse(parts[2],out var id)&&id==probe.Id)
+                    {
+                        if(parts[1]=="ERROR")probe.Completion.TrySetException(new IOException("Slave camera rejected the probe."));
+                        else if(_wifiProbeCamera.Feed(line,DateTimeOffset.UtcNow,NowMs) is { } frame)
+                            probe.Completion.TrySetResult(frame);
+                    }
+                    return;
+                }
+                Handle(master,line);
+            }
             catch(Exception ex) when (ex is FormatException or JsonException or InvalidOperationException or KeyNotFoundException or OverflowException or IOException or ArgumentException or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException or UnauthorizedAccessException)
             { Fault("invalid_or_unstored_wire_evidence"); }
         }
@@ -447,7 +529,8 @@ public sealed class WaterBenchSession
     }
     internal void ResetSensorDiagnostics(){lock(_gate)_sensorDiagnostic.Reset();}
     public object SensorDiagnostics(){lock(_gate)return _sensorDiagnostic.Snapshot(NowMs);}
-    internal SensorDiagnosticUpload? DiagnosticUpload(){lock(_gate)return _options.DiagnosticConfigurationValid&&_options.EnableSensorDiagnosticSync?_sensorDiagnostic.Upload(NowMs,DateTimeOffset.UtcNow,_options.BackendStationId,_options.SensorPeerMac):null;}
+    internal SensorDiagnosticUpload? DiagnosticUpload(){lock(_gate)return _options.DiagnosticConfigurationValid&&_options.EnableSensorDiagnosticSync
+        ?_sensorDiagnostic.UploadDue(NowMs,DateTimeOffset.UtcNow,_options.BackendStationId,_options.DiagnosticPeer):null;}
     public object Snapshot()
     {
         lock(_gate)return new {
@@ -455,7 +538,7 @@ public sealed class WaterBenchSession
             identified=Identified,recoveryRequired=_fault,error=_error,recoveryReadiness=RecoveryReadinessLocked(),
             startupInspectionRequired=true,historicalBatchRecoveryFailed=_historicalRecoveryFailed,recoveredBatches=_recoveredBatches,spoolCapacity=_spool.HasCapacity,
             master=_master,slave=_slave,batch=_batch,clean=_clean,nh3Sample=_sample,
-            sensorDiagnosticsOnly=_options.SensorDiagnosticsOnly,sensorDiagnostics=_options.SensorDiagnosticsOnly?_sensorDiagnostic.Snapshot(NowMs):null,
+            sensorDiagnosticsOnly=_options.SensorDiagnosticsOnly,sensorDiagnostics=_options.DiagnosticConfigurationValid?_sensorDiagnostic.Snapshot(NowMs):null,
             cleaningRunId=_cleanJournal?.RunId,cleaningJournalState=_cleanJournal?.State,physicalCleaningVerified=false,
             telemetry=_telemetry is null?null:new Dictionary<string,string>(_telemetry),telemetryReceivedAt=_telemetryAt,
             activeBatch=_activeBatch,startPending=_startPending,gatewayBootId=_boot,gatewayReady=_boot is not null&&!_fault,pendingCommandId=_pending?.Id,clockObservation=_clock,scheduleReadiness=ReadinessLocked(),savedCaptureIds=_saved.Keys.ToArray(),clockBasis="kiosk_receipt_not_exposure",

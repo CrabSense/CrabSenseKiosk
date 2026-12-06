@@ -7,7 +7,11 @@ public sealed class WaterBenchOptions
     public bool SensorDiagnosticsOnly { get; set; }
     public bool EnableSensorDiagnosticSync { get; set; }
     public string SensorPeerMac { get; set; } = "";
-    internal bool DiagnosticConfigurationValid => SensorDiagnosticsOnly && !EnableSupervisedControl && !UseBackendSchedule && !EnableBatchSync && !EnableMediaSync && !EnableNh3EvidenceSync && WireProtocol.HardwareId(SensorPeerMac);
+    internal bool WifiSensorDiagnostics => !SensorDiagnosticsOnly && !string.IsNullOrWhiteSpace(WifiListenAddress);
+    internal string DiagnosticPeer => WifiSensorDiagnostics ? SlaveHardwareId : SensorPeerMac;
+    internal bool DiagnosticConfigurationValid => (SensorDiagnosticsOnly || WifiSensorDiagnostics) &&
+        !EnableSupervisedControl && !UseBackendSchedule && !EnableBatchSync && !EnableMediaSync &&
+        !EnableNh3EvidenceSync && WireProtocol.HardwareId(DiagnosticPeer);
     public bool EnableSupervisedControl { get; set; }
     public bool UseBackendSchedule { get; set; }
     public bool EnableBatchSync { get; set; }
@@ -18,6 +22,12 @@ public sealed class WaterBenchOptions
     public string SlavePort { get; set; } = "";
     public string MasterHardwareId { get; set; } = "";
     public string SlaveHardwareId { get; set; } = "";
+    public string WifiListenAddress { get; set; } = "";
+    public int WifiPort { get; set; } = 8096;
+    public string WifiCertificatePath { get; set; } = "";
+    public string WifiCertificatePassword { get; set; } = "";
+    public string WifiMasterKey { get; set; } = "";
+    public string WifiSlaveKey { get; set; } = "";
     public string LocalOperatorKey { get; set; } = "";
     public string EvidenceDirectory { get; set; } = "water-bench-spool";
     public long MaxSpoolBytes { get; set; } = 256L * 1024 * 1024;
