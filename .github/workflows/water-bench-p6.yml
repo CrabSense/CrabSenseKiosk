@@ -44,15 +44,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Checkout exact P6 Backend candidate
+      - name: Checkout matching WF04 Backend commit
         uses: actions/checkout@v4
         with:
           repository: CrabSense/CrabSenseBE
-          ref: 9dd6c60839d2e9c0621901d22c744c4054e36209
+          ref: 25f51bc4a9f39ce2de0dc114b9b9fa581796f29e
           path: tests/_backend
           persist-credentials: false
       - name: Verify Backend pin
-        run: test "$(git -C tests/_backend rev-parse HEAD)" = 9dd6c60839d2e9c0621901d22c744c4054e36209
+        run: test "$(git -C tests/_backend rev-parse HEAD)" = 25f51bc4a9f39ce2de0dc114b9b9fa581796f29e
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"

@@ -32,7 +32,7 @@ using Xunit;
 
 namespace CrabSenseKiosk.CrossIntegration;
 
-public sealed class WaterBenchCrossIntegrationTests
+public sealed partial class WaterBenchCrossIntegrationTests
 {
     private static readonly Uri Origin=new("https://water-bench-ci.test");
     private static readonly Uri BatchEndpoint=new(Origin,"/api/edge/water-bench/batch-events");
@@ -106,7 +106,8 @@ public sealed class WaterBenchCrossIntegrationTests
         public void PopulateFeature(IEnumerable<ApplicationPart> parts,ControllerFeature feature)
         {
             var allowed=new[]{typeof(WaterBenchBatchEdgeController),typeof(WaterBenchMediaController),
-                typeof(WaterBenchNh3EdgeController),typeof(WaterBenchReceiptController),typeof(WaterBenchBatchController),typeof(WaterBenchNh3Controller),typeof(MediaController)};
+                typeof(WaterBenchNh3EdgeController),typeof(WaterBenchReceiptController),typeof(WaterBenchBatchController),typeof(WaterBenchNh3Controller),typeof(MediaController),
+                typeof(WaterBenchControlController),typeof(WaterBenchControlSyncController)};
 #if P6_SENSOR_DIAGNOSTICS
             allowed=allowed.Concat(new[]{typeof(WaterBenchEdgeSensorDiagnosticController),typeof(WaterBenchSensorDiagnosticController),typeof(WaterBenchTechnicalController)}).ToArray();
 #endif
@@ -231,7 +232,13 @@ public sealed class WaterBenchCrossIntegrationTests
             Assert.NotEqual(JsonValueKind.Null,row.GetProperty("sensorDiagnosticLastReceiptAt").ValueKind);
             Assert.False(row.TryGetProperty("phPinMv",out _));
         }
-        await Task.Delay(3100);
+        // The current Backend keeps diagnostics fresh for five seconds. Age the
+        // isolated fixture explicitly so the stale check does not depend on CI speed.
+        await using(var aging=ControlDb(cs))
+        {
+            var row=await aging.WaterBenchSensorDiagnostics.SingleAsync(x=>x.StationId==f.Station);
+            row.ObservedAt=DateTime.UtcNow.AddSeconds(-6);await aging.SaveChangesAsync();
+        }
         using(var stale=await Get(client,path,f.Admin))
         {
             var view=await Data(stale);Assert.False(view.GetProperty("fresh").GetBoolean());
@@ -283,6 +290,7 @@ public sealed class WaterBenchCrossIntegrationTests
         var root=Path.Combine(Path.GetTempPath(),"water-bench-ci-"+Guid.NewGuid().ToString("N"));
         var storage=new PrivateStorage();using var server=Server(cs,f,storage);
         using var direct=server.CreateClient();direct.BaseAddress=Origin;
+        await VerifyWebControl(direct,f,cs);
 #if P6_SENSOR_DIAGNOSTICS
         await VerifyRawDiagnostics(direct,f,cs);
 #endif

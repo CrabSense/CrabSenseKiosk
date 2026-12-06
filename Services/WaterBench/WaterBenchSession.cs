@@ -8,7 +8,7 @@ namespace CrabSenseKiosk.Services.WaterBench;
 public sealed record BenchCommand(Guid RequestId,string Action,int Id=0,int Mask=0,uint CaptureId=0,uint[]? Values=null);
 public sealed record BenchRecoveryRequest(Guid RequestId,bool InspectionConfirmed,string Reason);
 
-public sealed class WaterBenchSession
+public sealed partial class WaterBenchSession
 {
     private readonly object _gate = new();
     private readonly WaterBenchOptions _options;
@@ -45,7 +45,8 @@ public sealed class WaterBenchSession
     private uint _lastSequence;
     private ClockObservation? _clock;
     private PendingCommand? _pending;
-    private sealed record PendingCommand(Guid Id,uint Seq,string Action,long SentMs,string Boot,string AttemptSha256);
+    private sealed record PendingCommand(Guid Id,uint Seq,string Action,long SentMs,string Boot,string AttemptSha256,
+        BenchOperatorPrompt? Prompt=null);
     private sealed record ImageLink(string Batch,string Analyte,string Session,uint CaptureId,DateTimeOffset At,long MonotonicMs);
     private static long NowMs => (long)(Stopwatch.GetTimestamp() * (1000.0 / Stopwatch.Frequency));
 
@@ -74,6 +75,7 @@ public sealed class WaterBenchSession
         {
             InterruptCleaning("connection_replaced");InterruptTimeline("connection_replaced");EndUnknown("connection_replaced");
             _cleanJournal=null;
+            ClearOperatorState();
             _sensorDiagnostic.Reset();
             _wifiSlaveWrite=wifiSlaveWrite;
             _wifiMasterPongAtMs=_wifiSlavePongAtMs=0;
@@ -102,6 +104,7 @@ public sealed class WaterBenchSession
             _sensorDiagnostic.Reset();
             if(!commissioningPeerLoss) _wifiMasterPongAtMs=_wifiSlavePongAtMs=0;
             _write=null; _master=_slave=null; _boot=null; _clock=null;
+            ClearOperatorState();
             _batchAtMs=_cleanAtMs=_telemetryAtMs=0;_helloNonce=Guid.Empty;_camera.Reset(); _links.Clear(); _frames.Clear(); _saved.Clear();
             BestEffort("connection_closed",new { reason=_error,recoveryRequired=_fault,physicalCompletionConfirmed=false });
         }
@@ -185,6 +188,7 @@ public sealed class WaterBenchSession
     private void EndUnknown(string reason)
     {
         if(_pending is not { } p)return;
+        _gatewaySequenceUncertain=true;
         _pending=null;
         try{_spool.FinishCommand(new(1,p.Id,_connection,p.Boot,p.Seq,p.AttemptSha256,"unknown",reason,DateTimeOffset.UtcNow));}
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or FormatException or JsonException or InvalidOperationException){}
@@ -202,6 +206,9 @@ public sealed class WaterBenchSession
     }
     private void Fault(string error)
     {
+        _operatorPrompt=null;
+        if(error is "gateway_sequence_conflict" or "unmatched_gateway_ack" or "gateway_boot_sequence_or_clock_changed")
+            _gatewaySequenceUncertain=true;
         if(_options.WifiSensorDiagnostics)_sensorDiagnostic.Reset();
         // CLEAN FAULT is immediately followed by structured CLEAN STATUS.
         if(error!="firmware_clean_fault")InterruptCleaning(error);
@@ -366,7 +373,7 @@ public sealed class WaterBenchSession
             if(rtt<0||rtt>=3000||Math.Abs((utc-_helloSentUtc).TotalMilliseconds-rtt)>500||
                 (_boot is not null&&(_boot!=h.Boot||h.LastSequence!=_lastSequence)))
             {Fault("gateway_boot_sequence_or_clock_changed");return;}
-            _boot=h.Boot;_lastSequence=h.LastSequence;
+            _boot=h.Boot;_lastSequence=h.LastSequence;_gatewaySequenceUncertain=false;
             _clock=new(h.Boot,h.UptimeMs,_helloSentUtc.AddMilliseconds(rtt/2.0),rtt,now);
             Store("clock_observation",_clock);return;
         }
@@ -383,6 +390,9 @@ public sealed class WaterBenchSession
                 ack.Accepted?"accepted":"rejected",ack.Reason,utc,ack,_clock?.Estimate(ack.UptimeMs,now)));
             bool cleanAck=_cleanJournal?.Ack(ack,utc)==true;
             _pending=null;_lastSequence=ack.Sequence;
+            if(ack.Accepted&&p.Action=="cleanReset")_cleanJournal=null;
+            if(!ack.Accepted&&_operatorPrompt is null&&p.Prompt is {} prior&&prior.BatchId==_activeBatch)
+                _operatorPrompt=prior;
             if(cleanAck&&_cleanJournal?.State=="interrupted_observed"){Fault("clean_ack_contradiction");return;}
             if(start){_startPending=false;_batchAtMs=_cleanAtMs=0;}
             return;
@@ -416,6 +426,7 @@ public sealed class WaterBenchSession
                 _timeline.Start(line,_pending is {Action:"manual" or "scheduled"} pending?pending.Id:null,utc);
             }
             _activeBatch=p[2];_startPending=false;_sample=null;_nh3SampleEvent=_nh3ImageEvent=null;_sessions.Clear();_saved.Clear();_links.Clear();_frames.Clear();_camera.Reset();
+            ClearOperatorState();
             Store("batch_start",line);return;
         }
         if(line.StartsWith("BATCH SESSION ",StringComparison.Ordinal))
@@ -429,7 +440,7 @@ public sealed class WaterBenchSession
         }
         if(line.StartsWith("BATCH REACTION ",StringComparison.Ordinal))
         {
-            _timeline?.Reaction(line,utc);Store("operator_event",line);return;
+            _timeline?.Reaction(line,utc);ObserveReaction(line,utc);Store("operator_event",line);return;
         }
         if(line.StartsWith("BATCH IMAGE ",StringComparison.Ordinal))
         {
@@ -447,7 +458,9 @@ public sealed class WaterBenchSession
             if(state<0||state>3)throw new FormatException("Batch state.");
             if(state==1&&e.GetProperty("batch_id").GetString()!=_activeBatch)Fault("unknown_running_batch");
             _timeline?.Status(e,utc);_batch=e;_batchAtMs=now;Store("batch_status",e);
-            if(state==3)Fault("firmware_batch_fault");
+            ObserveBatchSteps(e);
+            if(state is 0 or 2 or 3&&_operatorPrompt?.Action is not ("cleanRoute" or "cleanVerify"))_operatorPrompt=null;
+            if(state==3&&!_fault)Fault("firmware_batch_fault");
             return;
         }
         if(line.StartsWith("CLEAN STATUS ",StringComparison.Ordinal))
@@ -458,6 +471,7 @@ public sealed class WaterBenchSession
             else if(status.Step is not ("idle" or "complete" or "fault")&&!_fault)
             {Fault("unassociated_cleaning_observation");return;}
             _clean=e;_cleanAtMs=now;
+            ObserveCleaningPrompt(e,utc);
             if(status.Step=="fault")
             {
                 if(!_fault)Fault("firmware_clean_fault");
@@ -527,11 +541,12 @@ public sealed class WaterBenchSession
         if(line.StartsWith("BATCH RESET",StringComparison.Ordinal))
         {
             InterruptTimeline("reset_before_terminal_status");_timeline=null;
-            _activeBatch=null;_sample=null;_nh3SampleEvent=_nh3ImageEvent=null;_sessions.Clear();_links.Clear();_frames.Clear();_saved.Clear();_camera.Reset();Store("operator_event",line);return;
+            _activeBatch=null;_sample=null;_nh3SampleEvent=_nh3ImageEvent=null;_sessions.Clear();_links.Clear();_frames.Clear();_saved.Clear();_camera.Reset();ClearOperatorState();Store("operator_event",line);return;
         }
         // Only a matching structured ACK may resolve a command. Human-readable REJECT is evidence only.
         if(line.StartsWith("BATCH FAULT",StringComparison.Ordinal))Fault("firmware_reported_fault");
         if(line.StartsWith("CLEAN FAULT",StringComparison.Ordinal))Fault("firmware_clean_fault");
+        ObserveOperatorLine(line,utc);
         if(line.StartsWith("BATCH ",StringComparison.Ordinal)||line.StartsWith("CLEAN ",StringComparison.Ordinal)||line.StartsWith("REJECT",StringComparison.Ordinal))
             Store("operator_event",line);
     }
@@ -548,6 +563,7 @@ public sealed class WaterBenchSession
         }
         string mediaId=_spool.Frame(frame,link,identity);
         _saved.Add(id,(mediaId,link.Analyte));_links.Remove(id);_frames.Remove(id);
+        SetOperatorPrompt("image",link.Analyte=="NO2"?1:link.Analyte=="NO3"?2:3,"image_saved",frame.ReceivedAt,id);
     }
     internal void ResetSensorDiagnostics(){lock(_gate)_sensorDiagnostic.Reset();}
     public object SensorDiagnostics(){lock(_gate)return _sensorDiagnostic.Snapshot(NowMs);}
@@ -556,14 +572,20 @@ public sealed class WaterBenchSession
     public object Snapshot()
     {
         lock(_gate)return new {
-            enabled=_options.Enabled,controlEnabled=_options.EnableSupervisedControl,connection=_connection,
+            enabled=_options.Enabled,controlEnabled=_options.EnableSupervisedControl,remoteControlEnabled=_options.EnableBackendControl,connection=_connection,
             identified=Identified,recoveryRequired=_fault,error=_error,recoveryReadiness=RecoveryReadinessLocked(),
+            gatewaySequenceUncertain=_gatewaySequenceUncertain,
+            recoveryResetReadiness=new{batchReset=RecoveryResetReadinessLocked("batchReset"),cleanReset=RecoveryResetReadinessLocked("cleanReset")},
             startupInspectionRequired=true,historicalBatchRecoveryFailed=_historicalRecoveryFailed,recoveredBatches=_recoveredBatches,spoolCapacity=_spool.HasCapacity,
             master=_master,slave=_slave,batch=_batch,clean=_clean,nh3Sample=_sample,
             sensorDiagnosticsOnly=_options.SensorDiagnosticsOnly,sensorDiagnostics=_options.DiagnosticConfigurationValid?_sensorDiagnostic.Snapshot(NowMs):null,
             cleaningRunId=_cleanJournal?.RunId,cleaningJournalState=_cleanJournal?.State,physicalCleaningVerified=false,
             telemetry=_telemetry is null?null:new Dictionary<string,string>(_telemetry),telemetryReceivedAt=_telemetryAt,
             activeBatch=_activeBatch,startPending=_startPending,gatewayBootId=_boot,gatewayReady=_boot is not null&&!_fault,pendingCommandId=_pending?.Id,clockObservation=_clock,scheduleReadiness=ReadinessLocked(),savedCaptureIds=_saved.Keys.ToArray(),clockBasis="kiosk_receipt_not_exposure",
+            operatorPrompt=_operatorPrompt,channelSteps=new Dictionary<string,string>(_channelSteps),
+            reactions=_reactions.Values.OrderBy(x=>x.Analyte,StringComparer.Ordinal).ToArray(),
+            savedCaptures=_saved.Select(x=>new{captureId=x.Key,analyte=x.Value.Analyte,
+                sessionId=_sessions.GetValueOrDefault(x.Value.Analyte)}).ToArray(),
             physicalAlignmentVerified=false,backendUploadImplemented=true
         };
     }
@@ -609,6 +631,8 @@ public sealed class WaterBenchSession
         }
     }
     public bool TryCommand(BenchCommand request,out string message)
+        =>TryCommandCore(request,out message,false);
+    private bool TryCommandCore(BenchCommand request,out string message,bool inspectedRecoveryReset)
     {
         lock(_gate)
         {
@@ -635,7 +659,7 @@ public sealed class WaterBenchSession
                 catch(Exception ex) when(ex is IOException or InvalidOperationException or TimeoutException)
                 {Fault("readiness_probe_failed");return false;}
             }
-            if(!Identified||_fault||_boot is null||!_spool.HasCapacity)return false;
+            if(!Identified||(_fault&&!inspectedRecoveryReset)||_boot is null||!_spool.HasCapacity)return false;
             if(_pending is not null||_helloNonce!=Guid.Empty){message="Gateway busy; no duplicate dispatch.";return false;}
             if(_spool.HasCommand(request.RequestId)){message="Request ID already recorded; query command status.";return false;}
             if(_startPending){message="Start pending; inspect firmware, no retry.";return false;}
@@ -662,7 +686,8 @@ public sealed class WaterBenchSession
                 var attempt=new BenchCommandAttempt(1,request.RequestId,_options.BackendStationId,_connection,_boot,seq,
                     request,command,DateTimeOffset.UtcNow);
                 string digest=_spool.BeginCommand(attempt);
-                _pending=new(request.RequestId,seq,request.Action,NowMs,_boot,digest);
+                _pending=new(request.RequestId,seq,request.Action,NowMs,_boot,digest,_operatorPrompt);
+                if(IsPromptAction(request.Action))_operatorPrompt=null;
                 if(request.Action=="cleanStart")
                 {
                     _cleanJournal=new(_options.BackendStationId,_connection,_boot,request.RequestId,request.Mask,_spool);

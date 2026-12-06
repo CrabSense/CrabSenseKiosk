@@ -7,6 +7,7 @@
     <IsTestProject>true</IsTestProject>
     <!-- Reuse Kiosk's existing friend assembly contract; separate test project/output. -->
     <AssemblyName>CrabSenseKiosk.Tests</AssemblyName>
+    <WaterBenchBackendProject Condition="'$(WaterBenchBackendProject)' == ''">../_backend/src/CrabSenseBE.Api/CrabSenseBE.Api.csproj</WaterBenchBackendProject>
     <DefineConstants Condition="'$(EnableSensorDiagnosticIntegration)' == 'true'">$(DefineConstants);P6_SENSOR_DIAGNOSTICS</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
@@ -16,6 +17,6 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.5.7" PrivateAssets="all" />
     <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="8.0.8" />
     <ProjectReference Include="../../CrabSenseKiosk.csproj" />
-    <ProjectReference Include="../_backend/src/CrabSenseBE.Api/CrabSenseBE.Api.csproj" />
+    <ProjectReference Include="$(WaterBenchBackendProject)" />
   </ItemGroup>
 </Project>

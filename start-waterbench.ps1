@@ -1,6 +1,8 @@
 # Run only with loads isolated. Saves non-secret startup paths, not credentials.
-param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId,[switch]$Production,[guid]$BackendStationId)
+param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId,[switch]$Production,[guid]$BackendStationId,[switch]$EnableWebControl,[switch]$RequireScheduleApproval)
 $ErrorActionPreference='Stop'
+if($EnableWebControl -and (!$Production -or $BackendStationId -eq [guid]::Empty)){throw 'EnableWebControl requires Production and an explicit BackendStationId.'}
+if($RequireScheduleApproval -and !$Production){throw 'RequireScheduleApproval requires Production.'}
 Set-Location $PSScriptRoot
 $profilePath=Join-Path $PSScriptRoot 'waterbench-start.local.json'
 if(Test-Path $profilePath){
@@ -35,16 +37,18 @@ $env:WaterBench__WifiMasterKey=$c.master
 $env:WaterBench__WifiSlaveKey=$c.slave
 $env:WaterBench__LocalOperatorKey=$c.operator
 $env:WaterBench__EvidenceDirectory=Join-Path (Split-Path $SettingsPath) 'water-bench-spool'
-foreach($name in @('SensorDiagnosticsOnly','EnableSensorDiagnosticSync','EnableSupervisedControl','UseBackendSchedule','EnableBatchSync','EnableMediaSync','EnableNh3EvidenceSync')){[Environment]::SetEnvironmentVariable('WaterBench__'+$name,'false','Process')}
+foreach($name in @('SensorDiagnosticsOnly','EnableSensorDiagnosticSync','EnableSupervisedControl','EnableBackendControl','UseBackendSchedule','EnableBatchSync','EnableMediaSync','EnableNh3EvidenceSync')){[Environment]::SetEnvironmentVariable('WaterBench__'+$name,'false','Process')}
 if($Production){
     $env:WaterBench__EnableSupervisedControl='true'
     $env:WaterBench__AutoDispatchSchedule='true'
+    if($RequireScheduleApproval){$env:WaterBench__AutoDispatchSchedule='false'}
     if($null -ne $BackendStationId -and $BackendStationId -ne [guid]::Empty){
         $env:WaterBench__BackendStationId=$BackendStationId.ToString()
         $env:WaterBench__UseBackendSchedule='true'
         $env:WaterBench__EnableBatchSync='true'
         $env:WaterBench__EnableMediaSync='true'
         $env:WaterBench__EnableNh3EvidenceSync='true'
+        if($EnableWebControl){$env:WaterBench__EnableBackendControl='true'}
     }
 }else{$env:WaterBench__AutoDispatchSchedule='false'}
 $httpsNames=@('Kestrel__Endpoints__Http__Url','Kestrel__Endpoints__Https__Url','Kestrel__Endpoints__Https__Certificate__Path','Kestrel__Endpoints__Https__Certificate__Password')
