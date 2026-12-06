@@ -36,5 +36,12 @@ $env:WaterBench__WifiSlaveKey=$c.slave
 $env:WaterBench__LocalOperatorKey=$c.operator
 $env:WaterBench__EvidenceDirectory=Join-Path (Split-Path $SettingsPath) 'water-bench-spool'
 foreach($name in @('SensorDiagnosticsOnly','EnableSensorDiagnosticSync','EnableSupervisedControl','UseBackendSchedule','EnableBatchSync','EnableMediaSync','EnableNh3EvidenceSync')){[Environment]::SetEnvironmentVariable('WaterBench__'+$name,'false','Process')}
+$httpsNames=@('Kestrel__Endpoints__Http__Url','Kestrel__Endpoints__Https__Url','Kestrel__Endpoints__Https__Certificate__Path','Kestrel__Endpoints__Https__Certificate__Password')
+$previous=@{}
+foreach($name in $httpsNames){$previous[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}
+$env:Kestrel__Endpoints__Http__Url='http://0.0.0.0:8090'
+$env:Kestrel__Endpoints__Https__Url="https://${KioskAddress}:8443"
+$env:Kestrel__Endpoints__Https__Certificate__Path=$CertificatePath
+$env:Kestrel__Endpoints__Https__Certificate__Password=$c.password
 try { & (Join-Path $PSScriptRoot 'start-kiosk.bat') }
-finally { foreach($name in @('WifiCertificatePassword','WifiMasterKey','WifiSlaveKey','LocalOperatorKey')){[Environment]::SetEnvironmentVariable('WaterBench__'+$name,$null,'Process')} }
+finally { foreach($name in $httpsNames){[Environment]::SetEnvironmentVariable($name,$previous[$name],'Process')}; foreach($name in @('WifiCertificatePassword','WifiMasterKey','WifiSlaveKey','LocalOperatorKey')){[Environment]::SetEnvironmentVariable('WaterBench__'+$name,$null,'Process')} }
