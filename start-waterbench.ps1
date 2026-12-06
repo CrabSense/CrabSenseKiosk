@@ -1,5 +1,5 @@
 # Run only with loads isolated. Saves non-secret startup paths, not credentials.
-param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId)
+param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId,[switch]$Production,[guid]$BackendStationId)
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 $profilePath=Join-Path $PSScriptRoot 'waterbench-start.local.json'
@@ -36,6 +36,17 @@ $env:WaterBench__WifiSlaveKey=$c.slave
 $env:WaterBench__LocalOperatorKey=$c.operator
 $env:WaterBench__EvidenceDirectory=Join-Path (Split-Path $SettingsPath) 'water-bench-spool'
 foreach($name in @('SensorDiagnosticsOnly','EnableSensorDiagnosticSync','EnableSupervisedControl','UseBackendSchedule','EnableBatchSync','EnableMediaSync','EnableNh3EvidenceSync')){[Environment]::SetEnvironmentVariable('WaterBench__'+$name,'false','Process')}
+if($Production){
+    $env:WaterBench__EnableSupervisedControl='true'
+    $env:WaterBench__AutoDispatchSchedule='true'
+    if($BackendStationId -ne [guid]::Empty){
+        $env:WaterBench__BackendStationId=$BackendStationId.ToString()
+        $env:WaterBench__UseBackendSchedule='true'
+        $env:WaterBench__EnableBatchSync='true'
+        $env:WaterBench__EnableMediaSync='true'
+        $env:WaterBench__EnableNh3EvidenceSync='true'
+    }
+}else{$env:WaterBench__AutoDispatchSchedule='false'}
 $httpsNames=@('Kestrel__Endpoints__Http__Url','Kestrel__Endpoints__Https__Url','Kestrel__Endpoints__Https__Certificate__Path','Kestrel__Endpoints__Https__Certificate__Password')
 $previous=@{}
 foreach($name in $httpsNames){$previous[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}

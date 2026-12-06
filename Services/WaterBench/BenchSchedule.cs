@@ -196,6 +196,8 @@ public sealed class BenchSchedule : IDisposable
                 _lastProbeMs=Environment.TickCount64;
                 _session.ProbeScheduleReadiness();
             }
+            if(_options.AutoDispatchSchedule && _options.EnableSupervisedControl && _state.Slot is {State:"due"} pending && _session.ScheduleReadiness()=="ready")
+                Approve(pending.Id,utc,out _);
         }
     }
     public object Snapshot(DateTimeOffset now)
@@ -203,7 +205,7 @@ public sealed class BenchSchedule : IDisposable
         lock(_gate)return new {
             enabled=_options.Enabled&&!_storageFault&&EffectiveEnabled,backendOwned=_options.UseBackendSchedule,backendState=_backendState,backendFresh=BackendFresh,backendStationId=_state.BackendStationId,backendVersion=_state.BackendVersion,storageHealthy=!_storageFault&&_lease is not null,
             timezone="UTC+07:00 (Vietnam)",settings=_state.Settings,nextDueUtc=EffectiveEnabled?ScheduleCalendar.Next(_state.Settings,now):null,
-            lastSlot=_state.Slot,approvalRequired=true,allAnalytesMask=7,
+            lastSlot=_state.Slot,approvalRequired=!(_options.AutoDispatchSchedule&&_options.EnableSupervisedControl),allAnalytesMask=7,
             readiness=_session.ScheduleReadiness(),autoReplay=false
         };
     }

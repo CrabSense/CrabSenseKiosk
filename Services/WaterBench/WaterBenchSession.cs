@@ -567,6 +567,12 @@ public sealed class WaterBenchSession
             physicalAlignmentVerified=false,backendUploadImplemented=true
         };
     }
+    private static bool CompatibleControllerBus(JsonElement master,JsonElement slave)
+    {
+        static bool Enabled(JsonElement board,string key)=>board.TryGetProperty(key,out var value)&&value.ValueKind==JsonValueKind.True;
+        return (Enabled(master,"rs485Enabled")&&Enabled(slave,"rs485Enabled"))||
+               (Enabled(master,"espNowFlowEnabled")&&Enabled(slave,"espNowFlowEnabled"));
+    }
     private string ReadinessLocked()
     {
         if(!_options.Enabled||!_options.EnableSupervisedControl)return "supervised_control_disabled";
@@ -581,7 +587,7 @@ public sealed class WaterBenchSession
         try
         {
             if(!_master!.Value.GetProperty("outputsEnabled").GetBoolean()||!_slave!.Value.GetProperty("outputsEnabled").GetBoolean()||
-                !_master.Value.GetProperty("rs485Enabled").GetBoolean()||!_slave.Value.GetProperty("rs485Enabled").GetBoolean()||
+                !CompatibleControllerBus(_master.Value,_slave.Value)||
                 !_slave.Value.GetProperty("cameraSupported").GetBoolean())return "firmware_capability_disabled";
             if(_batch.Value.GetProperty("state").GetInt32()!=0)return "batch_not_idle";
             if(!_clean.Value.GetProperty("ready_for_assay").GetBoolean()||_clean.Value.GetProperty("dirty_mask").GetInt32()!=0||
