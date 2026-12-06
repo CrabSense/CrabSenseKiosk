@@ -114,6 +114,11 @@ public sealed class WaterBenchSession
         }
     }
 
+    internal bool NeedsWifiInventory(bool master)
+    {
+        lock(_gate) return _wifiSlaveWrite is not null && !(master ? _master.HasValue : _slave.HasValue);
+    }
+
     internal object? WifiHeartbeatPeers()
     {
         lock (_gate)
@@ -121,11 +126,15 @@ public sealed class WaterBenchSession
             var now=NowMs;
             // Live TLS pongs are the link signal. Inventory and the gateway
             // command handshake are separate and must not hide a connected board.
-            if (_wifiSlaveWrite is null ||
-                _wifiMasterPongAtMs==0 || _wifiSlavePongAtMs==0 ||
-                now-_wifiMasterPongAtMs>3000 || now-_wifiSlavePongAtMs>3000)
-                return null;
-            return new { masterHardwareId=_options.MasterHardwareId, slaveHardwareId=_options.SlaveHardwareId };
+            if (_wifiSlaveWrite is null && (!_options.EnableIndependentWifiHeartbeat ||
+                string.IsNullOrWhiteSpace(_options.WifiListenAddress))) return null;
+            if (!WireProtocol.HardwareId(_options.MasterHardwareId) || !WireProtocol.HardwareId(_options.SlaveHardwareId) ||
+                _options.MasterHardwareId==_options.SlaveHardwareId) return null;
+            var masterOnline=_wifiSlaveWrite is not null && _wifiMasterPongAtMs!=0 && now-_wifiMasterPongAtMs<=3000;
+            var slaveOnline=_wifiSlaveWrite is not null && _wifiSlavePongAtMs!=0 && now-_wifiSlavePongAtMs<=3000;
+            // Keep the legacy pair payload conservative until BE supports independent flags.
+            if(!_options.EnableIndependentWifiHeartbeat && (!masterOnline || !slaveOnline)) return null;
+            return new { masterHardwareId=_options.MasterHardwareId, slaveHardwareId=_options.SlaveHardwareId, masterOnline, slaveOnline };
         }
     }
 

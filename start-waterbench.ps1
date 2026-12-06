@@ -1,0 +1,40 @@
+# Run only with loads isolated. Saves non-secret startup paths, not credentials.
+param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId)
+$ErrorActionPreference='Stop'
+Set-Location $PSScriptRoot
+$profilePath=Join-Path $PSScriptRoot 'waterbench-start.local.json'
+if(Test-Path $profilePath){
+    $saved=Get-Content $profilePath -Raw | ConvertFrom-Json
+    if(!$SettingsPath){$SettingsPath=$saved.settingsPath}
+    if(!$CertificatePath){$CertificatePath=$saved.certificatePath}
+    if(!$KioskAddress){$KioskAddress=$saved.kioskAddress}
+    if(!$MasterHardwareId){$MasterHardwareId=$saved.masterHardwareId}
+    if(!$SlaveHardwareId){$SlaveHardwareId=$saved.slaveHardwareId}
+}
+if(!$SettingsPath -or !$CertificatePath -or !$KioskAddress){throw 'Specify SettingsPath, CertificatePath and KioskAddress on first run.'}
+if($MasterHardwareId -cnotmatch '^[0-9a-f]{12}$' -or $SlaveHardwareId -cnotmatch '^[0-9a-f]{12}$' -or $MasterHardwareId -eq $SlaveHardwareId){throw 'Specify distinct lower-case 12-hex board IDs.'}
+if(!(Get-NetIPAddress -AddressFamily IPv4 | Where-Object IPAddress -eq $KioskAddress)){throw 'Configured kiosk address is not assigned to this PC. Check DHCP and certificate before starting.'}
+$SettingsPath=(Resolve-Path $SettingsPath).Path
+$CertificatePath=(Resolve-Path $CertificatePath).Path
+$c=Get-Content $SettingsPath -Raw | ConvertFrom-Json
+if($c.master -notmatch '^[0-9a-fA-F]{64}$' -or $c.slave -notmatch '^[0-9a-fA-F]{64}$' -or $c.master -eq $c.slave -or ([string]$c.operator).Length -lt 32 -or !$c.password){throw 'Invalid local commissioning credentials.'}
+$p=ConvertTo-SecureString $c.password -AsPlainText -Force
+$cert=(Get-PfxData -FilePath $CertificatePath -Password $p).EndEntityCertificates | Select-Object -First 1
+if(!$cert -or $cert.NotBefore -gt (Get-Date) -or $cert.NotAfter -lt (Get-Date)){throw 'Certificate is missing or outside its validity period.'}
+$san=($cert.Extensions | Where-Object {$_.Oid.Value -eq '2.5.29.17'} | ForEach-Object {$_.Format($true)}) -join ' '
+if($san -notmatch ('(?<![0-9.])'+[regex]::Escape($KioskAddress)+'(?![0-9.])')){throw 'Certificate SAN does not contain the kiosk address.'}
+@{settingsPath=$SettingsPath;certificatePath=$CertificatePath;kioskAddress=$KioskAddress;masterHardwareId=$MasterHardwareId;slaveHardwareId=$SlaveHardwareId} | ConvertTo-Json | Set-Content $profilePath
+$env:WaterBench__Enabled='true'
+$env:WaterBench__WifiListenAddress=$KioskAddress
+$env:WaterBench__WifiPort='8096'
+$env:WaterBench__MasterHardwareId=$MasterHardwareId
+$env:WaterBench__SlaveHardwareId=$SlaveHardwareId
+$env:WaterBench__WifiCertificatePath=$CertificatePath
+$env:WaterBench__WifiCertificatePassword=$c.password
+$env:WaterBench__WifiMasterKey=$c.master
+$env:WaterBench__WifiSlaveKey=$c.slave
+$env:WaterBench__LocalOperatorKey=$c.operator
+$env:WaterBench__EvidenceDirectory=Join-Path (Split-Path $SettingsPath) 'water-bench-spool'
+foreach($name in @('SensorDiagnosticsOnly','EnableSensorDiagnosticSync','EnableSupervisedControl','UseBackendSchedule','EnableBatchSync','EnableMediaSync','EnableNh3EvidenceSync')){[Environment]::SetEnvironmentVariable('WaterBench__'+$name,'false','Process')}
+try { & (Join-Path $PSScriptRoot 'start-kiosk.bat') }
+finally { foreach($name in @('WifiCertificatePassword','WifiMasterKey','WifiSlaveKey','LocalOperatorKey')){[Environment]::SetEnvironmentVariable('WaterBench__'+$name,$null,'Process')} }
