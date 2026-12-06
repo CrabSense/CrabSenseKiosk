@@ -39,7 +39,7 @@ foreach($name in @('SensorDiagnosticsOnly','EnableSensorDiagnosticSync','EnableS
 if($Production){
     $env:WaterBench__EnableSupervisedControl='true'
     $env:WaterBench__AutoDispatchSchedule='true'
-    if($BackendStationId -ne [guid]::Empty){
+    if($null -ne $BackendStationId -and $BackendStationId -ne [guid]::Empty){
         $env:WaterBench__BackendStationId=$BackendStationId.ToString()
         $env:WaterBench__UseBackendSchedule='true'
         $env:WaterBench__EnableBatchSync='true'
