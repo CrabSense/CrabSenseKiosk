@@ -34,6 +34,11 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(stopping);
             listener.Start(4);
             log.LogInformation("WaterBench TLS transport listening on {Endpoint}", listener.LocalEndpoint);
+            if (!options.EnableSupervisedControl)
+            {
+                await RunCommissioningAsync(listener, certificate, stopping);
+                return;
+            }
             var peers = new Dictionary<bool, WifiPeer>();
             try
             {
@@ -101,6 +106,115 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
         {
             listener.Stop();
             session.Disconnected();
+        }
+    }
+
+    // Commissioning has no physical control authority. Keep each authenticated socket
+    // alive independently; rebuild only the logical pair when membership changes.
+    private async Task RunCommissioningAsync(TcpListener listener, X509Certificate2 certificate, CancellationToken stopping)
+    {
+        var gate = new object();
+        var peers = new Dictionary<bool, WifiPeer>();
+        var workers = new List<Task>();
+        bool paired = false;
+        void Remove(WifiPeer peer)
+        {
+            lock(gate)
+            {
+                if (!peers.TryGetValue(peer.Master,out var current) || current != peer) return;
+                peers.Remove(peer.Master);
+                if(paired) { paired=false; session.Disconnected(); }
+                session.CommissioningPeerOffline(peer.Master);
+            }
+        }
+        async Task Work(WifiPeer peer)
+        {
+            using var ct = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+            async Task Ping()
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+                while(await timer.WaitForNextTickAsync(ct.Token))
+                {
+                    peer.Send("WB PING");
+                    lock(gate)
+                    {
+                        if(paired && session.NeedsWifiInventory(peer.Master)) peer.Send("inventory");
+                    }
+                }
+            }
+            async Task Read()
+            {
+                var last=System.Diagnostics.Stopwatch.StartNew();
+                while(!ct.IsCancellationRequested)
+                {
+                    using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct.Token);
+                    deadline.CancelAfter(Deadline);
+                    try
+                    {
+                        var line=await peer.Reader.ReadAsync(WireProtocol.MaxLine,deadline.Token);
+                        last.Restart();
+                        lock(gate)
+                        {
+                            if(!peers.TryGetValue(peer.Master,out var current)||current!=peer) return;
+                            if(line=="WB PONG") session.ObserveWifiPong(peer.Master);
+                            else if(paired && line.Length>0) session.Feed(peer.Master,line);
+                        }
+                    }
+                    catch(OperationCanceledException) when(!ct.IsCancellationRequested)
+                    {
+                        if(last.Elapsed>TimeSpan.FromSeconds(15)) throw new TimeoutException("WaterBench TLS peer sent no line.");
+                    }
+                }
+            }
+            var read=Read(); var ping=Ping();
+            try { await await Task.WhenAny(read,ping); }
+            catch(Exception ex) when(ex is IOException or SocketException or OperationCanceledException or TimeoutException or ObjectDisposedException)
+            { if(!stopping.IsCancellationRequested) log.LogWarning("WaterBench commissioning peer ended: {Role}; {Reason}",peer.Master?"master":"slave",ex.Message); }
+            finally
+            {
+                Remove(peer); ct.Cancel(); peer.Dispose();
+                try { await Task.WhenAll(read,ping); }
+                catch(Exception ex) when(ex is IOException or SocketException or OperationCanceledException or TimeoutException or ObjectDisposedException) {}
+            }
+        }
+        async Task Maintain()
+        {
+            using var timer=new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+            while(await timer.WaitForNextTickAsync(stopping))
+                lock(gate) { if(paired) session.Maintain(); }
+        }
+        var maintenance=Maintain();
+        try
+        {
+            while(!stopping.IsCancellationRequested)
+            {
+                var peer=await AcceptAsync(listener,certificate,stopping);
+                if(peer is null) continue;
+                lock(gate)
+                {
+                    if(peers.TryGetValue(peer.Master,out var old)) { Remove(old); old.Dispose(); }
+                    try
+                    {
+                        peer.Send("WB READY");
+                        peers.Add(peer.Master,peer);
+                        if(peers.Count==2)
+                        {
+                            session.Connected(peers[true].Send,peers[false].Send);
+                            paired=true;
+                        }
+                        workers.RemoveAll(x=>x.IsCompletedSuccessfully);
+                        workers.Add(Work(peer));
+                    }
+                    catch(Exception ex) when(ex is IOException or SocketException or TimeoutException or ObjectDisposedException)
+                    { Remove(peer); peer.Dispose(); log.LogWarning("WaterBench commissioning attach failed: {Reason}",ex.Message); }
+                }
+            }
+        }
+        finally
+        {
+            lock(gate) { foreach(var peer in peers.Values) peer.Dispose(); }
+            try { await Task.WhenAll(workers.Append(maintenance)); }
+            catch(OperationCanceledException) when(stopping.IsCancellationRequested) {}
         }
     }
 

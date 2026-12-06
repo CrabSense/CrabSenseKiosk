@@ -91,7 +91,10 @@ public sealed class WaterBenchSession
     {
         lock(_gate)
         {
-            if (_activeBatch is not null || _write is not null) { _fault=true; _error="connection_lost_inspect_before_restart"; }
+            if (_activeBatch is not null || (_write is not null && (_options.EnableSupervisedControl || _wifiSlaveWrite is null))) { _fault=true; _error="connection_lost_inspect_before_restart"; }
+            else if(_wifiSlaveWrite is not null && !_options.EnableSupervisedControl && !_historicalRecoveryFailed &&
+                (!_fault || _error is "gateway_handshake_timeout" or "gateway_handshake_transport" or "gateway_boot_sequence_or_clock_changed" or "connection_lost_inspect_before_restart"))
+            { _fault=false; _error=null; }
             InterruptCleaning("disconnect");InterruptTimeline("disconnect");
             EndUnknown("disconnect");
             _wifiProbe?.Completion.TrySetException(new IOException("WaterBench connection closed."));
@@ -108,10 +111,15 @@ public sealed class WaterBenchSession
     {
         lock (_gate)
         {
-            if (_wifiSlaveWrite is null) return;
+            if (_wifiSlaveWrite is null && (_options.EnableSupervisedControl || !_options.EnableIndependentWifiHeartbeat)) return;
             if (master) _wifiMasterPongAtMs=NowMs;
             else _wifiSlavePongAtMs=NowMs;
         }
+    }
+
+    internal void CommissioningPeerOffline(bool master)
+    {
+        lock(_gate) { if(master) _wifiMasterPongAtMs=0; else _wifiSlavePongAtMs=0; }
     }
 
     internal bool NeedsWifiInventory(bool master)
@@ -130,8 +138,8 @@ public sealed class WaterBenchSession
                 string.IsNullOrWhiteSpace(_options.WifiListenAddress))) return null;
             if (!WireProtocol.HardwareId(_options.MasterHardwareId) || !WireProtocol.HardwareId(_options.SlaveHardwareId) ||
                 _options.MasterHardwareId==_options.SlaveHardwareId) return null;
-            var masterOnline=_wifiSlaveWrite is not null && _wifiMasterPongAtMs!=0 && now-_wifiMasterPongAtMs<=3000;
-            var slaveOnline=_wifiSlaveWrite is not null && _wifiSlavePongAtMs!=0 && now-_wifiSlavePongAtMs<=3000;
+            var masterOnline=(_wifiSlaveWrite is not null || !_options.EnableSupervisedControl) && _wifiMasterPongAtMs!=0 && now-_wifiMasterPongAtMs<=3000;
+            var slaveOnline=(_wifiSlaveWrite is not null || !_options.EnableSupervisedControl) && _wifiSlavePongAtMs!=0 && now-_wifiSlavePongAtMs<=3000;
             // Keep the legacy pair payload conservative until BE supports independent flags.
             if(!_options.EnableIndependentWifiHeartbeat && (!masterOnline || !slaveOnline)) return null;
             return new { masterHardwareId=_options.MasterHardwareId, slaveHardwareId=_options.SlaveHardwareId, masterOnline, slaveOnline };
