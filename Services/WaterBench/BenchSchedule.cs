@@ -227,6 +227,20 @@ public sealed class BenchSchedule : IDisposable
             return sent;
         }
     }
+    internal int BackendConfigurationVersion{get{lock(_gate)return _state.BackendVersion??0;}}
+    internal bool DispatchBackend(BackendBenchCommand request,out string message)
+    {
+        lock(_gate)return _session.TryBackendCommand(request,_state.BackendVersion??0,out message);
+    }
+    internal bool ApproveBackend(BackendBenchCommand request,DateTimeOffset now,out string message)
+    {
+        lock(_gate)
+            return _session.TryBackendSchedule(request,_state.BackendVersion??0,()=>
+            {
+                bool accepted=Approve(request.SlotId??Guid.Empty,now,out var reason);
+                return (accepted,reason);
+            },out message);
+    }
     public void Dispose(){lock(_gate){_lease?.Dispose();_lease=null;}}
 }
 

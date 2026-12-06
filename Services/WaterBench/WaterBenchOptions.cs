@@ -11,9 +11,10 @@ public sealed class WaterBenchOptions
     internal bool WifiSensorDiagnostics => !SensorDiagnosticsOnly && !string.IsNullOrWhiteSpace(WifiListenAddress);
     internal string DiagnosticPeer => WifiSensorDiagnostics ? SlaveHardwareId : SensorPeerMac;
     internal bool DiagnosticConfigurationValid => (SensorDiagnosticsOnly || WifiSensorDiagnostics) &&
-        !EnableSupervisedControl && !UseBackendSchedule && !EnableBatchSync && !EnableMediaSync &&
+        !EnableSupervisedControl && !EnableBackendControl && !UseBackendSchedule && !EnableBatchSync && !EnableMediaSync &&
         !EnableNh3EvidenceSync && WireProtocol.HardwareId(DiagnosticPeer);
     public bool EnableSupervisedControl { get; set; }
+    public bool EnableBackendControl { get; set; }
     public bool AutoDispatchSchedule { get; set; }
     public bool UseBackendSchedule { get; set; }
     public bool EnableBatchSync { get; set; }

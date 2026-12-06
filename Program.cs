@@ -135,6 +135,13 @@ try
             builder.Services.AddHostedService<BackendSensorDiagnosticWorker>();
         }
         builder.Services.AddHostedService<BenchScheduleWorker>();
+        if(builder.Configuration.GetValue<bool>("WaterBench:EnableBackendControl"))
+        {
+            builder.Services.AddHttpClient(BackendBenchControlWorker.HttpName,c=>
+            {c.Timeout=TimeSpan.FromSeconds(8);c.MaxResponseContentBufferSize=65536;})
+                .ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false});
+            builder.Services.AddHostedService<BackendBenchControlWorker>();
+        }
         if(builder.Configuration.GetValue<bool>("WaterBench:EnableBatchSync"))
         {
             builder.Services.AddHttpClient("water-bench-batch-sync",c=>
