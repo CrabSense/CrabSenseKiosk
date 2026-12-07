@@ -47,6 +47,14 @@ or old runtime snapshot disables Web actions until communication recovers.
 7. Follow firmware completion and synchronization, then use the existing
    assessment/review/publication panels.
 
+Firmware can withdraw a route while other samples react if the remaining
+preparation window no longer keeps image deadlines apart. Its optional
+`BATCH STATUS.route_pending` field (0 none, 1 NO2, 2 NO3, 3 NH3) makes Kiosk
+remove that Web prompt. A rejected ACK arriving later cannot restore it.
+When the firmware offers a new route window, Kiosk assigns a new prompt ID;
+an old queued confirmation does not apply. Older firmware without the field
+retains the existing prompt behavior. Sample and reagent timing is unchanged.
+
 ## Command outcomes and interrupted work
 
 `awaiting_ack` means a command was recorded and sent. `acknowledged` requires a
