@@ -391,7 +391,7 @@ public sealed partial class WaterBenchSession
             bool cleanAck=_cleanJournal?.Ack(ack,utc)==true;
             _pending=null;_lastSequence=ack.Sequence;
             if(ack.Accepted&&p.Action=="cleanReset")_cleanJournal=null;
-            if(!ack.Accepted&&_operatorPrompt is null&&p.Prompt is {} prior&&prior.BatchId==_activeBatch)
+            if(!ack.Accepted&&_operatorPrompt is null&&p.Prompt is {} prior&&CanRestoreOperatorPrompt(prior))
                 _operatorPrompt=prior;
             if(cleanAck&&_cleanJournal?.State=="interrupted_observed"){Fault("clean_ack_contradiction");return;}
             if(start){_startPending=false;_batchAtMs=_cleanAtMs=0;}
@@ -457,6 +457,7 @@ public sealed partial class WaterBenchSession
             var e=WireProtocol.Json(line[13..]);int state=e.GetProperty("state").GetInt32();
             if(state<0||state>3)throw new FormatException("Batch state.");
             if(state==1&&e.GetProperty("batch_id").GetString()!=_activeBatch)Fault("unknown_running_batch");
+            ObserveBatchRoute(e);
             _timeline?.Status(e,utc);_batch=e;_batchAtMs=now;Store("batch_status",e);
             ObserveBatchSteps(e);
             if(state is 0 or 2 or 3&&_operatorPrompt?.Action is not ("cleanRoute" or "cleanVerify"))_operatorPrompt=null;

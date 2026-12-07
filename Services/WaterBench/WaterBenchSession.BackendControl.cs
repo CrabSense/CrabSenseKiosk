@@ -9,13 +9,16 @@ public sealed record BenchReactionTiming(string Analyte,DateTimeOffset StartedAt
 public sealed partial class WaterBenchSession
 {
     private BenchOperatorPrompt? _operatorPrompt;
+    private int? _observedRouteChannel;
     private bool _gatewaySequenceUncertain;
     private readonly Dictionary<string,string> _channelSteps=new(StringComparer.Ordinal);
     private readonly Dictionary<string,BenchReactionTiming> _reactions=new(StringComparer.Ordinal);
     internal string ControlDirectory=>Path.Combine(_spool.Root,"web-control");
 
     internal static bool IsPromptAction(string action)=>action is "route" or "confirm" or "optical" or "image" or "cleanRoute" or "cleanVerify";
-    private void ClearOperatorState(){_operatorPrompt=null;_channelSteps.Clear();_reactions.Clear();}
+    private void ClearOperatorState(){_operatorPrompt=null;_observedRouteChannel=null;_channelSteps.Clear();_reactions.Clear();}
+    private bool CanRestoreOperatorPrompt(BenchOperatorPrompt prompt)=>prompt.BatchId==_activeBatch&&
+        (prompt.Action!="route"||_observedRouteChannel is null||_observedRouteChannel==prompt.Channel);
     private static string Analyte(int channel)=>channel==1?"NO2":channel==2?"NO3":"NH3";
     private static bool ConfirmationStep(string step)=>step is "confirm_sample" or "mix1" or "mix2" or "mix3" or "powder_add" or "powder_mix";
     private void SetOperatorPrompt(string action,int channel,string step,DateTimeOffset at,uint? capture=null)
@@ -44,10 +47,13 @@ public sealed partial class WaterBenchSession
         var parts=line.Split(';',2)[0].Split(' ',StringSplitOptions.RemoveEmptyEntries);
         if(parts.Length<4||parts[0]!="BATCH"||parts[2]!=_activeBatch||
             !int.TryParse(parts[3],out int channel)||channel is <1 or >3)return;
-        if(parts[1]=="ROUTE"&&parts.Length==4)SetOperatorPrompt("route",channel,"route",at);
-        else if(parts[1]=="OPTICAL"&&parts.Length==4)SetOperatorPrompt("optical",channel,"image",at);
+        if(parts[1]=="ROUTE"&&parts.Length==4)
+        {_observedRouteChannel=channel;SetOperatorPrompt("route",channel,"route",at);}
+        else if(parts[1]=="OPTICAL"&&parts.Length==4)
+        {_observedRouteChannel=0;SetOperatorPrompt("optical",channel,"image",at);}
         else if(parts[1]=="STEP"&&parts.Length==5)
         {
+            _observedRouteChannel=0;
             var step=parts[4];_channelSteps[Analyte(channel)]=step;
             if(_operatorPrompt?.Channel==channel&&(!ConfirmationStep(step)||_operatorPrompt.Step!=step))_operatorPrompt=null;
             if(ConfirmationStep(step))SetOperatorPrompt("confirm",channel,step,at);
@@ -58,6 +64,16 @@ public sealed partial class WaterBenchSession
         foreach(var (name,key) in new[]{("NO2","no2"),("NO3","no3"),("NH3","nh3")})
             if(status.TryGetProperty(key,out var step)&&step.ValueKind==JsonValueKind.String)
                 _channelSteps[name]=step.GetString()!;
+    }
+    private void ObserveBatchRoute(JsonElement status)
+    {
+        // Older firmware has no route field. Absence must not revoke its prompt.
+        if(!status.TryGetProperty("route_pending",out var pending))return;
+        if(pending.ValueKind!=JsonValueKind.Number||!pending.TryGetInt32(out int channel)||channel is <0 or >3)
+            throw new FormatException("Invalid pending batch route.");
+        if(status.GetProperty("batch_id").GetString()!=_activeBatch)return;
+        _observedRouteChannel=channel;
+        if(_operatorPrompt is {Action:"route"} prompt&&prompt.Channel!=channel)_operatorPrompt=null;
     }
     private void ObserveReaction(string line,DateTimeOffset receivedAt)
     {

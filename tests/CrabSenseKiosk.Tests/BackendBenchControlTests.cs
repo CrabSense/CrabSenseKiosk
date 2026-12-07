@@ -65,11 +65,14 @@ public sealed class BackendBenchControlTests:IDisposable
     }
     private void Ack(Guid id,uint seq,bool accepted=true,string batch="")=>session.Feed(true,"GW ACK "+JsonSerializer.Serialize(new {
         version=1,boot_id=Boot,request_id=id.ToString("N"),seq,accepted,reason=accepted?"accepted":"rejected",uptime_ms=101,batch_id=batch}));
-    private void StartBatch()
+    private void StartBatch(int mask=1)
     {
-        var start=new BenchCommand(Guid.NewGuid(),"manual",Mask:1);Assert.True(session.TryCommand(start,out _));
-        session.Feed(true,$"BATCH START {Batch} mode=manual mask=1");Ack(start.RequestId,1,batch:Batch);
+        var start=new BenchCommand(Guid.NewGuid(),"manual",Mask:mask);Assert.True(session.TryCommand(start,out _));
+        session.Feed(true,$"BATCH START {Batch} mode=manual mask={mask}");Ack(start.RequestId,1,batch:Batch);
     }
+    private void RouteStatus(object? pending,string batch=Batch,int mask=1)=>session.Feed(true,"BATCH STATUS "+
+        JsonSerializer.Serialize(new{batch_id=batch,state=1,mask,work=0,owner=0,started=0,reacting=0,imaged=0,drained=0,
+            route_pending=pending,no2="idle",no3="idle",nh3="idle"}));
     [Fact]
     public void ReceiptAndFirmwareAckPreventDuplicateDispatchAcrossJournalReopen()
     {
@@ -114,6 +117,107 @@ public sealed class BackendBenchControlTests:IDisposable
         Assert.Equal("rejected",runner.Dispatch(Request("confirm",2),1).Status);
         Assert.Equal(before+1,writes.Count);
         Assert.Equal("acknowledged",runner.Dispatch(first,1).Status);
+    }
+    [Fact]
+    public void CanceledRouteCannotDispatchAndReopenedRouteGetsANewPromptIdentity()
+    {
+        StartBatch();session.Feed(true,$"BATCH ROUTE {Batch} 1; isolate feed");
+        var old=Request("route",1);int before=writes.Count;
+        RouteStatus(0);
+        Assert.Equal(JsonValueKind.Null,Snapshot().GetProperty("operatorPrompt").ValueKind);
+        Assert.Equal("rejected",runner.Dispatch(old,1).Status);Assert.Equal(before,writes.Count);
+        session.Feed(true,$"BATCH ROUTE {Batch} 1; isolate feed");
+        var current=Request("route",1);Assert.NotEqual(old.ExpectedPromptId,current.ExpectedPromptId);
+        Assert.Equal("rejected",runner.Dispatch(old with{RequestId=Guid.NewGuid()},1).Status);
+        Assert.Equal(before,writes.Count);Assert.Equal("awaiting_ack",runner.Dispatch(current,1).Status);
+        Assert.False(Snapshot().GetProperty("recoveryRequired").GetBoolean());
+    }
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RejectedRouteAckCannotResurrectAnObservedCancellation(bool statusFirst)
+    {
+        StartBatch();session.Feed(true,$"BATCH ROUTE {Batch} 1; isolate feed");
+        var command=Request("route",1);Assert.Equal("awaiting_ack",runner.Dispatch(command,1).Status);
+        int before=writes.Count;
+        if(statusFirst)RouteStatus(0);
+        Ack(command.RequestId,2,accepted:false,batch:Batch);
+        if(!statusFirst)
+        {
+            Assert.Equal(command.ExpectedPromptId,Snapshot().GetProperty("operatorPrompt").GetProperty("promptId").GetGuid());
+            RouteStatus(0);
+        }
+        Assert.Equal("rejected",runner.Reconcile(command.RequestId).Status);
+        Assert.Equal(JsonValueKind.Null,Snapshot().GetProperty("operatorPrompt").ValueKind);
+        Assert.Equal("rejected",runner.Dispatch(command with{RequestId=Guid.NewGuid()},1).Status);
+        Assert.Equal(before,writes.Count);Assert.False(Snapshot().GetProperty("recoveryRequired").GetBoolean());
+    }
+    [Fact]
+    public void LegacyStatusWithoutRouteFieldKeepsPromptAndRejectedAckRestoration()
+    {
+        StartBatch();session.Feed(true,$"BATCH ROUTE {Batch} 1; isolate feed");
+        var command=Request("route",1);Fresh(state:1);
+        Assert.Equal(command.ExpectedPromptId,Snapshot().GetProperty("operatorPrompt").GetProperty("promptId").GetGuid());
+        Assert.Equal("awaiting_ack",runner.Dispatch(command,1).Status);Fresh(state:1);
+        Ack(command.RequestId,2,accepted:false,batch:Batch);
+        Assert.Equal(command.ExpectedPromptId,Snapshot().GetProperty("operatorPrompt").GetProperty("promptId").GetGuid());
+        Assert.False(Snapshot().GetProperty("recoveryRequired").GetBoolean());
+    }
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void MatchingRouteStatusKeepsPromptButAnotherChannelRevokesIt(int channel)
+    {
+        StartBatch(7);session.Feed(true,$"BATCH ROUTE {Batch} {channel}; isolate feed");
+        var command=Request("route",channel);RouteStatus(channel,mask:7);
+        Assert.Equal(command.ExpectedPromptId,Snapshot().GetProperty("operatorPrompt").GetProperty("promptId").GetGuid());
+        RouteStatus(channel==3?1:channel+1,mask:7);
+        Assert.Equal(JsonValueKind.Null,Snapshot().GetProperty("operatorPrompt").ValueKind);
+        Assert.False(Snapshot().GetProperty("recoveryRequired").GetBoolean());
+    }
+    [Theory]
+    [InlineData("STEP", " confirm_sample")]
+    [InlineData("OPTICAL", "")]
+    public void RouteCancellationDoesNotClearAnotherOperatorAction(string kind,string suffix)
+    {
+        StartBatch();session.Feed(true,$"BATCH {kind} {Batch} 1{suffix}; operator confirmation");
+        var before=Snapshot().GetProperty("operatorPrompt").GetProperty("promptId").GetGuid();
+        RouteStatus(0);
+        Assert.Equal(before,Snapshot().GetProperty("operatorPrompt").GetProperty("promptId").GetGuid());
+        Assert.False(Snapshot().GetProperty("recoveryRequired").GetBoolean());
+    }
+    [Fact]
+    public void RejectedRouteAckAfterRecipeStepDoesNotRestorePriorRoute()
+    {
+        StartBatch();session.Feed(true,$"BATCH ROUTE {Batch} 1; isolate feed");
+        var command=Request("route",1);Assert.Equal("awaiting_ack",runner.Dispatch(command,1).Status);
+        session.Feed(true,$"BATCH STEP {Batch} 1 source");Ack(command.RequestId,2,accepted:false,batch:Batch);
+        Assert.Equal(JsonValueKind.Null,Snapshot().GetProperty("operatorPrompt").ValueKind);
+        Assert.False(Snapshot().GetProperty("recoveryRequired").GetBoolean());
+    }
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(4)]
+    [InlineData(1.5)]
+    [InlineData("1")]
+    [InlineData(true)]
+    [InlineData(null)]
+    public void MalformedRouteStatusFailsClosed(object? pending)
+    {
+        StartBatch();session.Feed(true,$"BATCH ROUTE {Batch} 1; isolate feed");RouteStatus(pending);
+        Assert.True(Snapshot().GetProperty("recoveryRequired").GetBoolean());
+        Assert.Equal(JsonValueKind.Null,Snapshot().GetProperty("operatorPrompt").ValueKind);
+    }
+    [Fact]
+    public void RouteStatusCannotUseAnotherBatchToAuthorizeAConfirmation()
+    {
+        StartBatch();session.Feed(true,$"BATCH ROUTE {Batch} 1; isolate feed");
+        var command=Request("route",1);int before=writes.Count;
+        RouteStatus(1,batch:"1111111111111111");
+        Assert.True(Snapshot().GetProperty("recoveryRequired").GetBoolean());
+        Assert.Equal(JsonValueKind.Null,Snapshot().GetProperty("operatorPrompt").ValueKind);
+        Assert.Equal("rejected",runner.Dispatch(command,1).Status);Assert.Equal(before,writes.Count);
     }
     [Fact]
     public void PowderMixPromptIsStableAndCannotBeConfirmedEarly()
