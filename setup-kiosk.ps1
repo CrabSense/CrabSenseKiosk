@@ -1,6 +1,7 @@
 ﻿param(
     [string]$BeUrl,
     [string]$Code,
+    [guid]$ExpectedKioskId,
     [switch]$Status
 )
 
@@ -83,6 +84,10 @@ try {
     $payload = $redeem.Content | ConvertFrom-Json
     $data = $payload.data
     if (-not $data.secret) { throw "The server rejected the provisioning code." }
+    if ($ExpectedKioskId -ne [guid]::Empty -and $data.kioskId -ne $ExpectedKioskId) {
+        Step "Provisioning" $false "The code belongs to a different Kiosk. Local credentials were not changed."
+        exit 1
+    }
     Set-Content -Path ".\kiosk-secret.txt" -Value $data.secret -NoNewline
     @(
         "kiosk=$($data.kioskCode)"

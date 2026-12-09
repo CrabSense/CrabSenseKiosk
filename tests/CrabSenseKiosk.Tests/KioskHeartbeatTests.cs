@@ -1,12 +1,66 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
+using CrabSenseKiosk.Controllers;
 using CrabSenseKiosk.Services;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
 namespace CrabSenseKiosk.Tests;
 public sealed class KioskHeartbeatTests
 {
+    [Theory]
+    [InlineData("127.0.0.1", HttpStatusCode.OK, 200, "Verified")]
+    [InlineData("::1", HttpStatusCode.Unauthorized, 409, "CredentialRejected")]
+    [InlineData("192.168.1.20", HttpStatusCode.OK, 404, null)]
+    public async Task KioskSession_OnlyVerifiesLocalRequests(string peer, HttpStatusCode cloudStatus, int status, string? state)
+    {
+        var kioskId = Guid.NewGuid();
+        using var handler = new SessionHandler(kioskId, cloudStatus);
+        var context = new DefaultHttpContext();
+        context.Connection.RemoteIpAddress = IPAddress.Parse(peer);
+        var controller = new HealthController(NullLogger<HealthController>.Instance)
+        {
+            ControllerContext = new ControllerContext { HttpContext = context }
+        };
+        var settings = Options.Create(new EdgeGatewayOptions { BackendUrl = "https://cloud.example", KioskSecret = "kiosk-secret" });
+
+        var result = await controller.KioskSession(settings, new Factory(handler), default);
+
+        Assert.Equal(status, Assert.IsAssignableFrom<IStatusCodeActionResult>(result).StatusCode);
+        Assert.Equal(state is null ? 0 : 1, handler.Calls);
+        if (state is null) return;
+        var value = Assert.IsAssignableFrom<ObjectResult>(result).Value;
+        var payload = JsonSerializer.SerializeToElement(value, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.Equal(state, payload.GetProperty("state").GetString());
+        Assert.DoesNotContain("kiosk-secret", payload.GetRawText());
+        if (cloudStatus == HttpStatusCode.OK)
+        {
+            Assert.Equal(kioskId, payload.GetProperty("kioskId").GetGuid());
+            Assert.Equal("KIOSK-009", payload.GetProperty("kioskCode").GetString());
+        }
+    }
+
+    private sealed class SessionHandler(Guid kioskId, HttpStatusCode status) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("/api/kiosks/me", request.RequestUri!.AbsolutePath);
+            Assert.Equal("kiosk-secret", request.Headers.GetValues("X-Kiosk-Key").Single());
+            return Task.FromResult(new HttpResponseMessage(status)
+            {
+                Content = JsonContent.Create(new { data = new { kioskId, kioskCode = "KIOSK-009" } })
+            });
+        }
+    }
+
     [Theory]
     [InlineData("https://cloud.example",true)]
     [InlineData("http://127.0.0.1:5080",true)]
