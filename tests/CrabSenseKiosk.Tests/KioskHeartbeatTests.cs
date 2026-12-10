@@ -104,13 +104,51 @@ public sealed class KioskHeartbeatTests
         var after=metrics.Snapshot();Assert.NotNull(after.EdgeSyncedAt);Assert.NotNull(after.RecordingCheckedAt);Assert.NotNull(after.UploadCheckedAt);
         Assert.True(after.ProcessMemoryBytes>=0);
     }
+    [Fact]
+    public async Task Heartbeat_ForwardsOnlyRecentApprovedRailCamSnapshots()
+    {
+        using var handler = new Fake();
+        var now = DateTime.UtcNow;
+        var registry = new ControllerRegistry();
+        registry.Set("RailCam-AABB", "Approved");
+        registry.Set("RailCam-EFFF", "Approved");
+        registry.Set("RailCam-CCDD", "Revoked");
+        registry.Set("ESP32-01", "Approved");
+        var worker = new KioskHeartbeatWorker(new Factory(handler),
+            Options.Create(new EdgeGatewayOptions { BackendUrl = "https://cloud.example", KioskSecret = "kiosk-secret" }),
+            NullLogger<KioskHeartbeatWorker>.Instance, telemetry: new SnapshotFeed(new[]
+            {
+                Snapshot("RailCam-AABB", now), Snapshot("RailCam-EFFF", now.AddMinutes(-2)),
+                Snapshot("RailCam-CCDD", now), Snapshot("ESP32-01", now)
+            }), controllers: registry);
+
+        Assert.Equal(HttpStatusCode.OK, await worker.SendOnceAsync(default));
+
+        var peer = Assert.Single(handler.Body.GetProperty("railPeers").EnumerateArray());
+        Assert.Equal("RailCam-AABB", peer.GetProperty("deviceCode").GetString());
+        Assert.Equal("01:23:45:67:AA:BB", peer.GetProperty("mac").GetString());
+        Assert.Equal(now, peer.GetProperty("receivedAt").GetDateTime());
+    }
+
+    private static CrabSenseKiosk.DTOs.TelemetrySnapshot Snapshot(string code, DateTime receivedAt) =>
+        new(code, "01:23:45:67:AA:BB", null, receivedAt, []);
+
+    private sealed class SnapshotFeed(IReadOnlyList<CrabSenseKiosk.DTOs.TelemetrySnapshot> snapshots) : ITelemetryService
+    {
+        public CrabSenseKiosk.DTOs.TelemetrySnapshot Store(CrabSenseKiosk.DTOs.TelemetryPayload payload) => throw new NotSupportedException();
+        public CrabSenseKiosk.DTOs.TelemetrySnapshot? GetLatest(string? mac = null) => throw new NotSupportedException();
+        public IReadOnlyList<CrabSenseKiosk.DTOs.TelemetrySnapshot> GetAll() => snapshots;
+    }
+
     private sealed class Factory(HttpMessageHandler handler):IHttpClientFactory{public HttpClient CreateClient(string name)=>new(handler,disposeHandler:false);}
     private sealed class Fake:HttpMessageHandler{
         public int Calls;
+        public JsonElement Body { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken ct){
             Calls++;Assert.Equal("/api/kiosks/heartbeat",req.RequestUri!.AbsolutePath);Assert.Equal(HttpMethod.Post,req.Method);
             Assert.Equal("kiosk-secret",req.Headers.GetValues("X-Kiosk-Key").Single());Assert.False(req.Headers.Contains("X-Device-Key"));
             using var json=JsonDocument.Parse(await req.Content!.ReadAsStringAsync(ct));Assert.True(IPAddress.TryParse(json.RootElement.GetProperty("lanIp").GetString(),out _)); // 2026-12-03 14:25 (+07): IP khai không có trên máy chạy test thì được thay bằng IP thật của máy, chỉ kiểm tra là IP hợp lệ.
+            Body = json.RootElement.Clone();
             return new HttpResponseMessage(HttpStatusCode.OK);
         }
     }

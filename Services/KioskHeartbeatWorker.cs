@@ -9,7 +9,8 @@ namespace CrabSenseKiosk.Services;
 
 // 2026-12-03 13:45 (+07): heartbeat tự lấy IP LAN hiện tại của máy Kiosk; IP khai trong cấu hình chỉ được dùng khi còn là địa chỉ của máy này (trước đây đổi Wi-Fi vẫn báo IP cũ).
 // A kiosk heartbeat proves gateway-to-cloud reachability, not camera/ESP32 health.
-public sealed class KioskHeartbeatWorker(IHttpClientFactory clients,IOptions<EdgeGatewayOptions> options,ILogger<KioskHeartbeatWorker> logger,KioskMonitoringMetrics? metrics=null,WaterBenchSession? waterBenchSession=null):BackgroundService
+public sealed class KioskHeartbeatWorker(IHttpClientFactory clients,IOptions<EdgeGatewayOptions> options,ILogger<KioskHeartbeatWorker> logger,KioskMonitoringMetrics? metrics=null,WaterBenchSession? waterBenchSession=null,
+    ITelemetryService? telemetry=null, IControllerRegistry? controllers=null):BackgroundService
 {
     private readonly EdgeGatewayOptions settings=options.Value;
     /// <summary>
@@ -66,7 +67,21 @@ public sealed class KioskHeartbeatWorker(IHttpClientFactory clients,IOptions<Edg
         client.Timeout=TimeSpan.FromSeconds(8);
         using var req=new HttpRequestMessage(HttpMethod.Post,endpoint);
         req.Headers.Add("X-Kiosk-Key",settings.KioskSecret.Trim());
-        req.Content=JsonContent.Create(new {lanIp=LanIp(settings.KioskLanIp,endpoint),waterBench=waterBenchSession?.WifiHeartbeatPeers()});
+        var since = DateTime.UtcNow.AddSeconds(-30);
+        var railPeers = telemetry?.GetAll()
+            .Where(snapshot => snapshot.ReceivedAt >= since && snapshot.DeviceCode is { Length: 12 } code &&
+                code.StartsWith("RailCam-", StringComparison.OrdinalIgnoreCase) && code[8..].All(Uri.IsHexDigit) &&
+                controllers?.IsAccepted(code) == true)
+            .OrderByDescending(snapshot => snapshot.ReceivedAt)
+            .Take(64)
+            .Select(snapshot => new { snapshot.DeviceCode, snapshot.Mac, snapshot.ReceivedAt })
+            .ToArray();
+        req.Content = JsonContent.Create(new
+        {
+            lanIp = LanIp(settings.KioskLanIp, endpoint),
+            waterBench = waterBenchSession?.WifiHeartbeatPeers(),
+            railPeers
+        });
         using var res=await client.SendAsync(req,ct);
         return res.StatusCode;
     }
