@@ -41,8 +41,7 @@ namespace CrabSenseKiosk.Controllers
             [FromServices] IHttpClientFactory clients,
             CancellationToken ct)
         {
-            var peer = HttpContext.Connection.RemoteIpAddress;
-            if (peer is null || !IPAddress.IsLoopback(peer.IsIPv4MappedToIPv6 ? peer.MapToIPv4() : peer))
+            if (!IsLocalConnection())
                 return NotFound();
 
             var settings = gateway.Value;
@@ -72,6 +71,20 @@ namespace CrabSenseKiosk.Controllers
             {
                 return StatusCode(502, new { state = "CloudUnavailable" });
             }
+        }
+
+        [HttpGet("controller-registration/{deviceCode}")]
+        public IActionResult ControllerRegistration(string deviceCode, [FromServices] IControllerRegistry registry)
+        {
+            if (!IsLocalConnection())
+                return NotFound();
+            return Ok(registry.GetRegistration(deviceCode) ?? new ControllerRegistration("Waiting", DateTimeOffset.MinValue));
+        }
+
+        private bool IsLocalConnection()
+        {
+            var peer = HttpContext.Connection.RemoteIpAddress;
+            return peer is not null && IPAddress.IsLoopback(peer.IsIPv4MappedToIPv6 ? peer.MapToIPv4() : peer);
         }
 
         private sealed record SessionEnvelope(SessionData? Data);

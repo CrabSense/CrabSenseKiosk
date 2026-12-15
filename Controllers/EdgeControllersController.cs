@@ -36,11 +36,14 @@ public sealed class EdgeControllersController : ControllerBase
             return BadRequest(new { ok = false, error = "controller_id is required" });
 
         var code = (body.DeviceCode ?? body.ControllerId)!.Trim();
-        var reported = await ReportAsync(code, body, ct);
+        var resolveRail = ControllerRegistry.IsRailBoardCode(code) && !string.IsNullOrWhiteSpace(body.Mac);
+        var requestedAt = DateTimeOffset.UtcNow;
+        var reported = await ReportAsync(code, body, resolveRail, ct);
         if (reported is null)
         {
             // Do not keep a cached approval after a failed cloud check.
-            if (!_registry.IsBlocked(code)) _registry.Set(code, "Pending");
+            if (resolveRail) _registry.RejectRailRegistration(code, body.Mac!, requestedAt);
+            else if (!_registry.IsBlocked(code)) _registry.Set(code, "Pending");
             return StatusCode(StatusCodes.Status503ServiceUnavailable, new
             {
                 ok = false, controller_id = code, status = "Pending",
@@ -48,12 +51,27 @@ public sealed class EdgeControllersController : ControllerBase
             });
         }
 
-        _registry.Set(code, reported.EdgeState);
-        if (_registry.IsAccepted(code)) _endpoints?.Record(code, HttpContext.Connection.RemoteIpAddress);
+        var deviceCode = reported.DeviceCode ?? code;
+        if (resolveRail)
+        {
+            if (reported.DeviceId is Guid id && id != Guid.Empty)
+            {
+                _registry.RecordRailRegistration(code, body.Mac!, deviceCode, reported.EdgeState, requestedAt);
+                if (_registry.AcceptedRailCode(code, body.Mac!) is { } accepted)
+                    _endpoints?.Record(accepted, HttpContext.Connection.RemoteIpAddress);
+            }
+            else _registry.RejectRailRegistration(code, body.Mac!, requestedAt);
+        }
+        else
+        {
+            _registry.RecordRegistration(code, reported.EdgeState);
+            if (_registry.IsAccepted(code)) _endpoints?.Record(code, HttpContext.Connection.RemoteIpAddress);
+        }
         return StatusCode(StatusCodes.Status201Created, new
         {
             ok = true,
             controller_id = code,
+            deviceCode,
             status = reported.EdgeState,
             secret = reported.Secret
         });
@@ -101,7 +119,7 @@ public sealed class EdgeControllersController : ControllerBase
         }
     }
 
-    private async Task<BeRegister?> ReportAsync(string code, RegisterBody body, CancellationToken ct)
+    private async Task<BeRegister?> ReportAsync(string code, RegisterBody body, bool resolveRail, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(_options.KioskSecret) || string.IsNullOrWhiteSpace(_options.BackendUrl))
         {
@@ -123,7 +141,8 @@ public sealed class EdgeControllersController : ControllerBase
                     mac = body.Mac,
                     firmware = body.Firmware,
                     hardware = body.Hardware,
-                    ipAddress = body.IpAddress
+                    ipAddress = body.IpAddress,
+                    resolveRailProfile = resolveRail
                 })
             };
             request.Headers.Add("X-Kiosk-Key", _options.KioskSecret);
@@ -131,7 +150,7 @@ public sealed class EdgeControllersController : ControllerBase
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning("BE register failed for {Code}: {Status}", code, response.StatusCode);
-                if ((int)response.StatusCode is 401 or 403 or 409) _registry.Set(code, "Rejected");
+                if (!resolveRail && (int)response.StatusCode is (401 or 403 or 409)) _registry.Set(code, "Rejected");
                 return null;
             }
 
@@ -186,6 +205,8 @@ public sealed class EdgeControllersController : ControllerBase
 
     private sealed class BeRegister
     {
+        public Guid? DeviceId { get; set; }
+        public string? DeviceCode { get; set; }
         [JsonPropertyName("edgeState")]
         public string EdgeState { get; set; } = "Pending";
 

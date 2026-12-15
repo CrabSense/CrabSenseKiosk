@@ -104,13 +104,16 @@ public sealed class KioskHeartbeatTests
         var after=metrics.Snapshot();Assert.NotNull(after.EdgeSyncedAt);Assert.NotNull(after.RecordingCheckedAt);Assert.NotNull(after.UploadCheckedAt);
         Assert.True(after.ProcessMemoryBytes>=0);
     }
-    [Fact]
-    public async Task Heartbeat_ForwardsOnlyRecentApprovedRailCamSnapshots()
+    [Theory]
+    [InlineData("RailCam-AABB")]
+    [InlineData("CTRL-21CE30E1-5C44-4F10-BA82-9C99187F9565")]
+    [InlineData("RailCam-AABB-2")]
+    public async Task Heartbeat_ForwardsOnlyRecentApprovedRailCamSnapshots(string code)
     {
         using var handler = new Fake();
         var now = DateTime.UtcNow;
         var registry = new ControllerRegistry();
-        registry.Set("RailCam-AABB", "Approved");
+        registry.RecordRailRegistration("RailCam-AABB", "01:23:45:67:AA:BB", code, "Approved", DateTimeOffset.UtcNow);
         registry.Set("RailCam-EFFF", "Approved");
         registry.Set("RailCam-CCDD", "Revoked");
         registry.Set("ESP32-01", "Approved");
@@ -118,14 +121,14 @@ public sealed class KioskHeartbeatTests
             Options.Create(new EdgeGatewayOptions { BackendUrl = "https://cloud.example", KioskSecret = "kiosk-secret" }),
             NullLogger<KioskHeartbeatWorker>.Instance, telemetry: new SnapshotFeed(new[]
             {
-                Snapshot("RailCam-AABB", now), Snapshot("RailCam-EFFF", now.AddMinutes(-2)),
+                Snapshot(code, now), Snapshot("RailCam-EFFF", now.AddMinutes(-2)),
                 Snapshot("RailCam-CCDD", now), Snapshot("ESP32-01", now)
             }), controllers: registry);
 
         Assert.Equal(HttpStatusCode.OK, await worker.SendOnceAsync(default));
 
         var peer = Assert.Single(handler.Body.GetProperty("railPeers").EnumerateArray());
-        Assert.Equal("RailCam-AABB", peer.GetProperty("deviceCode").GetString());
+        Assert.Equal(code, peer.GetProperty("deviceCode").GetString());
         Assert.Equal("01:23:45:67:AA:BB", peer.GetProperty("mac").GetString());
         Assert.Equal(now, peer.GetProperty("receivedAt").GetDateTime());
     }

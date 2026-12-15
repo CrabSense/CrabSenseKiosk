@@ -69,9 +69,8 @@ public sealed class KioskHeartbeatWorker(IHttpClientFactory clients,IOptions<Edg
         req.Headers.Add("X-Kiosk-Key",settings.KioskSecret.Trim());
         var since = DateTime.UtcNow.AddSeconds(-30);
         var railPeers = telemetry?.GetAll()
-            .Where(snapshot => snapshot.ReceivedAt >= since && snapshot.DeviceCode is { Length: 12 } code &&
-                code.StartsWith("RailCam-", StringComparison.OrdinalIgnoreCase) && code[8..].All(Uri.IsHexDigit) &&
-                controllers?.IsAccepted(code) == true)
+            .Where(snapshot => snapshot.ReceivedAt >= since &&
+                controllers?.IsAcceptedRailSnapshot(snapshot.DeviceCode, snapshot.Mac) == true)
             .OrderByDescending(snapshot => snapshot.ReceivedAt)
             .Take(64)
             .Select(snapshot => new { snapshot.DeviceCode, snapshot.Mac, snapshot.ReceivedAt })

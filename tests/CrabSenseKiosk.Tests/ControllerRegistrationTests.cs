@@ -41,6 +41,29 @@ public sealed class ControllerRegistrationTests
         Assert.True(registry.IsAccepted("ESP-TEST"));
     }
 
+    [Fact]
+    public async Task RailBoards_WithSameReportedCode_AreTrackedByMacAndBackendCode()
+    {
+        const string rawCode = "RailCam-8546";
+        const string manualCode = "CTRL-21CE30E1-5C44-4F10-BA82-9C99187F9565";
+        const string automaticCode = "RailCam-8546-2";
+        const string manualMac = "80:F1:B2:D6:85:46";
+        const string automaticMac = "82:F1:B2:D6:85:46";
+        var registry = new ControllerRegistry();
+        using var manual = new ResponseHandler(HttpStatusCode.OK, manualCode);
+        using var automatic = new ResponseHandler(HttpStatusCode.OK, automaticCode);
+        Assert.IsType<ObjectResult>(await Create(registry, manual).Register(new() { DeviceCode = rawCode, Mac = manualMac }, default));
+        Assert.IsType<ObjectResult>(await Create(registry, automatic).Register(new() { DeviceCode = rawCode, Mac = automaticMac }, default));
+        Assert.Equal(manualCode, registry.AcceptedRailCode(rawCode, manualMac));
+        Assert.Equal(automaticCode, registry.AcceptedRailCode(rawCode, automaticMac));
+        Assert.False(registry.IsAcceptedSnapshot(manualCode, automaticMac));
+
+        using var rejected = new ResponseHandler(HttpStatusCode.Conflict);
+        await Create(registry, rejected).Register(new() { DeviceCode = rawCode, Mac = automaticMac }, default);
+        Assert.Null(registry.AcceptedRailCode(rawCode, automaticMac));
+        Assert.Equal(manualCode, registry.AcceptedRailCode(rawCode, manualMac));
+    }
+
     private static EdgeControllersController Create(ControllerRegistry registry, HttpMessageHandler handler)
         => new(registry, new Factory(handler),
             Options.Create(new EdgeGatewayOptions { BackendUrl = "https://cloud.example", KioskSecret = "test-kiosk-key" }),
@@ -51,10 +74,14 @@ public sealed class ControllerRegistrationTests
     {
         public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
     }
-    private sealed class ResponseHandler(HttpStatusCode status) : HttpMessageHandler
+    private sealed class ResponseHandler(HttpStatusCode status, string? deviceCode = null) : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-            => Task.FromResult(new HttpResponseMessage(status)
-            { Content = JsonContent.Create(new { success = true, data = new { edgeState = "Online" } }) });
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (deviceCode is not null)
+                Assert.Contains("\"resolveRailProfile\":true", await request.Content!.ReadAsStringAsync(ct));
+            return new HttpResponseMessage(status)
+            { Content = JsonContent.Create(new { success = true, data = new { edgeState = "Online", deviceCode, deviceId = Guid.NewGuid() } }) };
+        }
     }
 }
