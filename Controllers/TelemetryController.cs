@@ -41,7 +41,11 @@ public sealed class TelemetryController : ControllerBase
         var deviceCode = string.IsNullOrWhiteSpace(payload.DeviceCode)
             ? payload.Mac.Trim()
             : payload.DeviceCode.Trim();
-        if (!_controllers.IsAccepted(deviceCode))
+        var isRailBoard = ControllerRegistry.IsRailBoardCode(deviceCode);
+        var acceptedCode = isRailBoard
+            ? _controllers.AcceptedRailCode(deviceCode, payload.Mac)
+            : _controllers.IsAcceptedSnapshot(deviceCode, payload.Mac) ? deviceCode : null;
+        if (acceptedCode is null)
         {
             if (_controllers.MarkIgnored(deviceCode))
             {
@@ -53,6 +57,9 @@ public sealed class TelemetryController : ControllerBase
             return Accepted(new { ok = true, ignored = true, deviceCode });
         }
 
+        payload.DeviceCode = acceptedCode;
+        if (isRailBoard && HttpContext.Connection.RemoteIpAddress is { } peer)
+            payload.IpAddress = (peer.IsIPv4MappedToIPv6 ? peer.MapToIPv4() : peer).ToString();
         var snapshot = _telemetry.Store(payload);
         _outbox.EnqueueAsync(snapshot).GetAwaiter().GetResult();
         _logger.LogInformation(

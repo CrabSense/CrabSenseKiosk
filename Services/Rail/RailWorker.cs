@@ -100,15 +100,15 @@ public sealed class RailWorker : BackgroundService
             if (string.IsNullOrWhiteSpace(snapshot.IpAddress)
                 || now - snapshot.ReceivedAt > TelemetryFresh
                 || !snapshot.Readings.Any(IsMotor)
-                || !_controllers.IsAccepted(snapshot.DeviceCode))
+                || !_controllers.IsAcceptedSnapshot(snapshot.DeviceCode, snapshot.Mac))
                 continue;
             if (BaseUrl(snapshot.IpAddress) is { } url)
                 boards.TryAdd(snapshot.DeviceCode, url);
         }
         foreach (var (device, address) in _options.Controllers)
         {
-            if (BaseUrl(address) is { } url)
-                boards[device] = url;
+            if (BaseUrl(address) is { } url && !boards.ContainsValue(url))
+                boards.TryAdd(device, url);
         }
         return boards
             .Where(board => !_controllers.IsBlocked(board.Key))
