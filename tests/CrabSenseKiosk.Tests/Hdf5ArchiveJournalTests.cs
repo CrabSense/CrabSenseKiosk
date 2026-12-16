@@ -1,7 +1,14 @@
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text.Json;
 using CrabSenseKiosk.DTOs;
 using CrabSenseKiosk.Services;
+using CrabSenseKiosk.Services.WaterBench;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using PureHDF;
 using Xunit;
@@ -10,6 +17,143 @@ namespace CrabSenseKiosk.Tests;
 
 public sealed class Hdf5ArchiveJournalTests
 {
+    [Fact]
+    public async Task Compressed_upload_clears_samples_only_after_a_matching_storage_receipt()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        var dbPath = Path.Combine(root.FullName, "kiosk.db");
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["Kiosk:DataPath"] = dbPath }).Build();
+        var options = Options.Create(new EdgeGatewayOptions { KioskSecret = "test-key" });
+        var kioskId = Guid.NewGuid();
+        var policy = new Hdf5ArchiveJournal.Policy(kioskId, Guid.NewGuid(), true, true, true, 60, 8, 7);
+        var now = DateTimeOffset.UtcNow;
+        try
+        {
+            var journal = new Hdf5ArchiveJournal(configuration, options);
+            await journal.SetPolicyAsync(policy, default);
+            await journal.StageEdgeV2Async(new(now.AddHours(-2).ToUnixTimeMilliseconds(),
+                "edge-v2", "sensor-board", "temperature", 27.5, "°C", -1, "event"), default);
+            var job = Assert.IsType<Hdf5ArchiveJournal.Job>(await journal.PrepareAsync(policy, now, default));
+            var reopened = new Hdf5ArchiveJournal(configuration, options);
+            var worker = new Hdf5ArchiveWorker(reopened, null!, options, NullLogger<Hdf5ArchiveWorker>.Instance,
+                Options.Create(new WaterBenchOptions()), null!);
+            using var handler = new UploadHandler(job.Id);
+            using var http = new HttpClient(handler);
+            var endpoint = new Uri("https://example.test/api/kiosk-archives/edge/");
+
+            await Assert.ThrowsAsync<HttpRequestException>(() => worker.UploadAsync(http, endpoint, "test-key", job, default));
+            Assert.Single(await reopened.SamplesAsync(job.Id, default));
+            Assert.False(await worker.UploadAsync(http, endpoint, "test-key", job, default));
+            Assert.Single(await reopened.SamplesAsync(job.Id, default));
+            Assert.True(await worker.UploadAsync(http, endpoint, "test-key", job, default));
+            Assert.Empty(await reopened.SamplesAsync(job.Id, default));
+            Assert.Null(await reopened.PendingUploadAsync(policy, default));
+            var file = Path.Combine(reopened.DirectoryPath, job.Id + ".h5");
+            Assert.Equal(handler.Checksum, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))).ToLowerInvariant());
+        }
+        finally
+        {
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath }.ToString());
+            SqliteConnection.ClearPool(db);
+            root.Delete(recursive: true);
+        }
+    }
+
+    private sealed class UploadHandler(string id) : HttpMessageHandler
+    {
+        private int _attempt;
+        public string Checksum { get; private set; } = "";
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.EndsWith($"/files/{id}/samples", request.RequestUri!.AbsolutePath);
+            Assert.Equal("application/gzip", request.Content!.Headers.ContentType?.MediaType);
+            Assert.Equal("test-key", Assert.Single(request.Headers.GetValues("X-Kiosk-Key")));
+            Checksum = Assert.Single(request.Headers.GetValues("X-Hdf5-Sha256"));
+            await using var stream = await request.Content.ReadAsStreamAsync(ct);
+            await using var gzip = new GZipStream(stream, CompressionMode.Decompress, leaveOpen: true);
+            using var payload = await JsonDocument.ParseAsync(gzip, cancellationToken: ct);
+            var sample = Assert.Single(payload.RootElement.EnumerateArray());
+            Assert.Equal("event", sample.GetProperty("eventId").GetString());
+            Assert.Equal(27.5, sample.GetProperty("value").GetDouble());
+            if (++_attempt == 1)
+                return new(HttpStatusCode.ServiceUnavailable);
+            return new(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new { success = true, data = new
+                {
+                    fileId = Guid.Parse(id), sha256 = _attempt == 2 ? new string('0', 64) : Checksum
+                } })
+            };
+        }
+    }
+
+    [Fact]
+    public async Task Reports_directory_failure_and_acknowledges_only_after_it_can_write()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        var dbPath = Path.Combine(root.FullName, "kiosk.db");
+        var archivePath = Path.Combine(root.FullName, "archive");
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Kiosk:DataPath"] = dbPath, ["Kiosk:Hdf5Directory"] = archivePath
+        }).Build();
+        var options = Options.Create(new EdgeGatewayOptions { KioskSecret = "test-key" });
+        var kioskId = Guid.NewGuid();
+        var version = Guid.NewGuid();
+        try
+        {
+            var journal = new Hdf5ArchiveJournal(configuration, options);
+            var worker = new Hdf5ArchiveWorker(journal, null!, options,
+                NullLogger<Hdf5ArchiveWorker>.Instance, Options.Create(new WaterBenchOptions()), null!);
+            using var handler = new PolicyHandler(kioskId, version);
+            using var http = new HttpClient(handler);
+            var endpoint = new Uri("https://example.test/api/kiosk-archives/edge/");
+            File.WriteAllText(archivePath, "path already occupied");
+            await worker.RefreshPolicyAsync(http, endpoint, "test-key", default);
+
+            Assert.EndsWith("/apply-failure", handler.ReportPath);
+            Assert.Contains("archive-directory", handler.ReportBody);
+            Assert.Contains(version.ToString(), handler.ReportBody);
+            Assert.Null(await journal.GetPolicyAsync(default));
+
+            File.Delete(archivePath);
+            await worker.RefreshPolicyAsync(http, endpoint, "test-key", default);
+            Assert.EndsWith("/applied", handler.ReportPath);
+            Assert.Equal(version, (await journal.GetPolicyAsync(default))?.Version);
+            Assert.Empty(Directory.EnumerateFiles(archivePath));
+        }
+        finally
+        {
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath }.ToString());
+            SqliteConnection.ClearPool(db);
+            root.Delete(recursive: true);
+        }
+    }
+
+    private sealed class PolicyHandler(Guid kioskId, Guid version) : HttpMessageHandler
+    {
+        public string ReportPath { get; private set; } = "";
+        public string ReportBody { get; private set; } = "";
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Get)
+                return new(System.Net.HttpStatusCode.OK)
+                {
+                    Content = JsonContent.Create(new { success = true, data = new
+                    {
+                        kioskId, version, enabled = true, includeSensors = true, includeUps = false,
+                        includeWaterBench = false, intervalMinutes = 60, maxFileMiB = 8, keepLocalDays = 7
+                    } })
+                };
+            ReportPath = request.RequestUri!.AbsolutePath;
+            ReportBody = await request.Content!.ReadAsStringAsync(ct);
+            return new(System.Net.HttpStatusCode.OK);
+        }
+    }
+
     [Fact]
     public async Task WaterBench_evidence_is_imported_once_across_restarts_and_edge_v2_keeps_its_event_id()
     {
