@@ -53,7 +53,7 @@ public sealed class Hdf5ArchiveWorker(
             using var refreshTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             refreshTimeout.CancelAfter(TimeSpan.FromSeconds(10));
             try { await RefreshPolicyAsync(http, root, key, refreshTimeout.Token); }
-            catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException
+            catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException or InvalidDataException
                 || ex is OperationCanceledException && !ct.IsCancellationRequested)
             {
                 logger.LogDebug("Chưa lấy được cấu hình HDF5 từ BE: {Message}", ex.Message);
@@ -79,7 +79,12 @@ public sealed class Hdf5ArchiveWorker(
             var job = await journal.PrepareAsync(policy, now, ct);
             if (job is null)
                 break;
-            await SealAsync(job, ct);
+            try { await SealAsync(journal, job, ct); }
+            catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+            {
+                logger.LogWarning("HDF5 seal deferred {Job}: {Type}", job.Id, ex.GetType().Name);
+                await journal.DeferAsync(job.Id, ct);
+            }
         }
 
         if (now >= _nextUpload && await journal.PendingUploadAsync(policy, ct) is { } upload)
@@ -92,7 +97,7 @@ public sealed class Hdf5ArchiveWorker(
                 else
                     await journal.DeferAsync(upload.Id, ct);
             }
-            catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException
+            catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException or InvalidDataException
                 || ex is OperationCanceledException && !ct.IsCancellationRequested)
             {
                 logger.LogDebug("Giữ file HDF5 để gửi lại: {Message}", ex.Message);
@@ -137,79 +142,82 @@ public sealed class Hdf5ArchiveWorker(
         if (!Directory.Exists(path))
             return;
 
-        var imported = await journal.WaterBenchEventsAsync(kioskId, ct);
         var count = 0;
-        foreach (var file in Directory.EnumerateFiles(path, "nh3-evidence-*.json"))
+        var files = Directory.EnumerateFiles(path, "nh3-evidence-*.json")
+            .Select(file => (file, id: BenchSyncQueue.TryFileId(Path.GetFileName(file), "nh3-evidence-", out var id)
+                ? id : Guid.Empty)).Where(item => item.id != Guid.Empty);
+        foreach (var batch in files.Chunk(256))
         {
-            ct.ThrowIfCancellationRequested();
-            if (!BenchSyncQueue.TryFileId(Path.GetFileName(file), "nh3-evidence-", out var id) || imported.Contains(id))
-                continue;
-            Nh3EvidenceEvent? evidence;
-            try
+            var imported = await journal.WaterBenchEventsAsync(kioskId, ct, batch.Select(x => x.id).ToArray());
+            foreach (var (file, id) in batch)
             {
-                evidence = BenchCommandAudit.Object(BenchCommandAudit.Read(file, 16384))
-                    .Deserialize<Nh3EvidenceEvent>(SampleJson);
-                if (evidence is null || evidence.EventId != id || evidence.StationId != options.BackendStationId
-                    || evidence.MasterHardwareId != options.MasterHardwareId || evidence.SlaveHardwareId != options.SlaveHardwareId)
+                ct.ThrowIfCancellationRequested();
+                if (imported.Contains(id))
                     continue;
-                Nh3EvidencePolicy.Validate(evidence);
-            }
-            catch (Exception ex) when (ex is FormatException or JsonException or IOException)
-            {
-                logger.LogDebug("HDF5 bỏ qua hồ sơ WaterBench chưa đọc được: {EventId}", id);
-                continue;
-            }
+                Nh3EvidenceEvent? evidence;
+                try
+                {
+                    evidence = BenchCommandAudit.Object(BenchCommandAudit.Read(file, 16384))
+                        .Deserialize<Nh3EvidenceEvent>(SampleJson);
+                    if (evidence is null || evidence.EventId != id || evidence.StationId != options.BackendStationId
+                        || evidence.MasterHardwareId != options.MasterHardwareId || evidence.SlaveHardwareId != options.SlaveHardwareId)
+                        continue;
+                    Nh3EvidencePolicy.Validate(evidence);
+                }
+                catch (Exception ex) when (ex is FormatException or JsonException or IOException)
+                {
+                    logger.LogDebug("HDF5 bỏ qua hồ sơ WaterBench chưa đọc được: {EventId}", id);
+                    continue;
+                }
 
-            var samples = new List<Hdf5ArchiveJournal.Sample>(2);
-            if (evidence.Sample is { } sample)
-            {
-                if (sample.Ph is { } ph)
-                    samples.Add(Row("nh3.sample.ph", ph, "pH", evidence.ClockEstimate?.EstimatedPhObservationUtc));
-                if (sample.TemperatureC is { } temperature)
-                    samples.Add(Row("nh3.sample.temperature", temperature, "°C", evidence.ClockEstimate?.EstimatedTemperatureObservationUtc));
-            }
-            await journal.StageWaterBenchAsync(kioskId, id, samples, ct);
-            if (++count >= 100)
-                break;
+                var samples = new List<Hdf5ArchiveJournal.Sample>(2);
+                if (evidence.Sample is { } sample)
+                {
+                    if (sample.Ph is { } ph)
+                        samples.Add(Row("nh3.sample.ph", ph, "pH", evidence.ClockEstimate?.EstimatedPhObservationUtc));
+                    if (sample.TemperatureC is { } temperature)
+                        samples.Add(Row("nh3.sample.temperature", temperature, "°C", evidence.ClockEstimate?.EstimatedTemperatureObservationUtc));
+                }
+                await journal.StageWaterBenchAsync(kioskId, id, samples, ct);
+                if (++count >= 100)
+                    return;
 
-            Hdf5ArchiveJournal.Sample Row(string code, decimal value, string unit, DateTimeOffset? observed) =>
-                new((observed ?? evidence.ReceivedAt).ToUnixTimeMilliseconds(), "waterbench",
-                    evidence.StationId.ToString("D"), code, (double)value, unit, -1, id.ToString("D"));
+                Hdf5ArchiveJournal.Sample Row(string code, decimal value, string unit, DateTimeOffset? observed) =>
+                    new((observed ?? evidence.ReceivedAt).ToUnixTimeMilliseconds(), "waterbench",
+                        evidence.StationId.ToString("D"), code, (double)value, unit, -1, id.ToString("D"));
+            }
         }
     }
 
-    private async Task SealAsync(Hdf5ArchiveJournal.Job job, CancellationToken ct)
+    internal static async Task SealAsync(Hdf5ArchiveJournal journal, Hdf5ArchiveJournal.Job job, CancellationToken ct)
     {
         Directory.CreateDirectory(journal.DirectoryPath);
         var path = Path.Combine(journal.DirectoryPath, job.Id + ".h5");
-        if (!File.Exists(path))
+        var samples = await journal.SamplesAsync(job.Id, ct);
+        var count = samples.Count;
+        if (count == 0)
+            throw new InvalidDataException("File HDF5 chưa có mẫu để đóng gói.");
+        var temp = path + ".tmp";
+        try
         {
-            var samples = await journal.SamplesAsync(job.Id, ct);
-            var count = samples.Count;
-            if (count == 0)
-                throw new InvalidDataException("File HDF5 chưa có mẫu để đóng gói.");
-            var temp = path + ".tmp";
-            try
+            while (true)
             {
-                while (true)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    File.Delete(temp);
-                    Write(temp, samples.Take(count).ToArray());
-                    if (new FileInfo(temp).Length <= job.MaxFileMiB * 1024L * 1024L)
-                        break;
-                    if (count == 1)
-                        throw new InvalidDataException("Một mẫu HDF5 vượt giới hạn file.");
-                    count /= 2;
-                }
-                if (count < samples.Count)
-                    await journal.SplitAsync(job.Id, count, ct);
-                using (var disk = new FileStream(temp, FileMode.Open, FileAccess.Write, FileShare.None))
-                    disk.Flush(flushToDisk: true);
-                File.Move(temp, path);
+                ct.ThrowIfCancellationRequested();
+                File.Delete(temp);
+                Write(temp, samples.Take(count).ToArray());
+                if (new FileInfo(temp).Length <= job.MaxFileMiB * 1024L * 1024L)
+                    break;
+                if (count == 1 || job.Sealed)
+                    throw new InvalidDataException("Một mẫu HDF5 vượt giới hạn file.");
+                count /= 2;
             }
-            finally { File.Delete(temp); }
+            if (count < samples.Count)
+                await journal.SplitAsync(job.Id, count, ct);
+            using (var disk = new FileStream(temp, FileMode.Open, FileAccess.Write, FileShare.None))
+                disk.Flush(flushToDisk: true);
+            File.Move(temp, path, overwrite: true);
         }
+        finally { File.Delete(temp); }
         await journal.SealAsync(job.Id, ct);
     }
 
@@ -218,7 +226,7 @@ public sealed class Hdf5ArchiveWorker(
     {
         var path = Path.Combine(journal.DirectoryPath, job.Id + ".h5");
         if (!File.Exists(path))
-            await SealAsync(job, ct);
+            await SealAsync(journal, job, ct);
         await using var file = File.OpenRead(path);
         var digest = Convert.ToHexString(await SHA256.HashDataAsync(file, ct)).ToLowerInvariant();
         file.Position = 0;
@@ -230,6 +238,13 @@ public sealed class Hdf5ArchiveWorker(
             "samples", "samples.json");
         request.Content = content;
         using var response = await http.SendAsync(request, ct);
+        if (response.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Conflict
+            or System.Net.HttpStatusCode.UnprocessableEntity)
+        {
+            // Replace rejected bytes atomically. Keep the original if rebuilding fails.
+            await file.DisposeAsync();
+            await SealAsync(journal, job, ct);
+        }
         response.EnsureSuccessStatusCode();
         var reply = await response.Content.ReadFromJsonAsync<Reply<Receipt>>(cancellationToken: ct);
         if (reply is not { Success: true, Data: { } receipt } || receipt.FileId != Guid.Parse(job.Id)

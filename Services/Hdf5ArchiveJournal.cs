@@ -42,6 +42,8 @@ public sealed class Hdf5ArchiveJournal
                 id TEXT PRIMARY KEY, kiosk TEXT NOT NULL, limit_mib INTEGER NOT NULL,
                 sealed INTEGER NOT NULL DEFAULT 0, uploaded_at INTEGER NULL, retry_at INTEGER NULL);
             CREATE INDEX IF NOT EXISTS ix_hdf5_jobs ON hdf5_jobs(kiosk, uploaded_at);
+            CREATE TABLE IF NOT EXISTS hdf5_failures (
+                id TEXT PRIMARY KEY, attempts INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS hdf5_waterbench_events (
                 kiosk TEXT NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(kiosk, event_id));
             """;
@@ -109,11 +111,17 @@ public sealed class Hdf5ArchiveJournal
         await tx.CommitAsync(ct);
     }
 
-    internal async Task<HashSet<Guid>> WaterBenchEventsAsync(Guid kioskId, CancellationToken ct)
+    internal async Task<HashSet<Guid>> WaterBenchEventsAsync(Guid kioskId, CancellationToken ct, Guid[]? candidates = null)
     {
         await using var db = Open();
         await using var command = db.CreateCommand();
-        command.CommandText = "SELECT event_id FROM hdf5_waterbench_events WHERE kiosk = $kiosk;";
+        command.CommandText = "SELECT event_id FROM hdf5_waterbench_events WHERE kiosk = $kiosk";
+        if (candidates != null)
+        {
+            command.CommandText += " AND event_id IN (SELECT value FROM json_each($ids))";
+            command.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(
+                candidates.Select(id => id.ToString("N"))));
+        }
         command.Parameters.AddWithValue("$kiosk", kioskId.ToString("N"));
         await using var reader = await command.ExecuteReaderAsync(ct);
         var imported = new HashSet<Guid>();
@@ -169,9 +177,10 @@ public sealed class Hdf5ArchiveJournal
         await using var command = db.CreateCommand();
         command.Transaction = tx;
         command.Parameters.AddWithValue("$kiosk", kiosk);
+        command.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
         command.CommandText = """
             SELECT id, limit_mib, sealed FROM hdf5_jobs
-            WHERE kiosk = $kiosk AND sealed = 0 ORDER BY rowid LIMIT 1;
+            WHERE kiosk = $kiosk AND sealed = 0 AND (retry_at IS NULL OR retry_at <= $now) ORDER BY rowid LIMIT 1;
             """;
         await using (var result = await command.ExecuteReaderAsync(ct))
         {
@@ -187,7 +196,6 @@ public sealed class Hdf5ArchiveJournal
             if (Convert.ToInt32(await command.ExecuteScalarAsync(ct)) != 0)
                 testId = null;
         }
-        command.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
         command.Parameters.AddWithValue("$force", testId is not null);
         command.CommandText = """
             SELECT window_end, limit_mib FROM hdf5_samples
@@ -288,13 +296,21 @@ public sealed class Hdf5ArchiveJournal
     }
 
     internal Task SealAsync(string id, CancellationToken ct) =>
-        UpdateJobAsync(id, "UPDATE hdf5_jobs SET sealed = 1 WHERE id = $id;", ct);
+        UpdateJobAsync(id, "UPDATE hdf5_jobs SET sealed = 1, retry_at = NULL WHERE id = $id;", ct);
 
     internal Task DeferAsync(string id, CancellationToken ct) =>
-        UpdateJobAsync(id, "UPDATE hdf5_jobs SET retry_at = $now + 60000 WHERE id = $id AND uploaded_at IS NULL;", ct);
+        UpdateJobAsync(id, """
+            INSERT INTO hdf5_failures(id, attempts)
+                SELECT id, 1 FROM hdf5_jobs WHERE id = $id AND uploaded_at IS NULL
+                ON CONFLICT(id) DO UPDATE SET attempts = MIN(6, attempts + 1);
+            UPDATE hdf5_jobs SET retry_at = $now + 60000 * MIN(30,
+                (SELECT 1 << (attempts - 1) FROM hdf5_failures WHERE id = $id))
+                WHERE id = $id AND uploaded_at IS NULL;
+            """, ct);
 
     internal Task ConfirmAsync(string id, CancellationToken ct) => UpdateJobAsync(id, """
         UPDATE hdf5_jobs SET uploaded_at = $now WHERE id = $id;
+        DELETE FROM hdf5_failures WHERE id = $id;
         DELETE FROM hdf5_samples WHERE job = $id;
         """, ct);
 

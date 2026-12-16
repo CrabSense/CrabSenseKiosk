@@ -44,9 +44,25 @@ public sealed class Hdf5ArchiveJournalTests
 
             Assert.Equal(evidence, Assert.Single(await reopened.WaterBenchEventsAsync(kioskId, default)));
             var job = Assert.IsType<Hdf5ArchiveJournal.Job>(await reopened.PrepareAsync(policy, now, default));
+            Assert.Empty(await reopened.WaterBenchEventsAsync(kioskId, default, [Guid.NewGuid()]));
+            await reopened.DeferAsync(job.Id, default);
+            await reopened.DeferAsync(job.Id, default);
+            var retryTime = DateTimeOffset.UtcNow;
+            Assert.Null(await reopened.PrepareAsync(policy, retryTime.AddSeconds(70), default));
+            Assert.Equal(job.Id, (await reopened.PrepareAsync(policy, retryTime.AddMinutes(3), default))?.Id);
             var rows = await reopened.SamplesAsync(job.Id, default);
             Assert.Equal(water.AsEnumerable(), rows.Where(x => x.Source == "waterbench"));
             Assert.Equal("live-event", Assert.Single(rows.Where(x => x.Source == "edge-v2")).EventId);
+            await Hdf5ArchiveWorker.SealAsync(reopened, job, default);
+            var filePath = Path.Combine(reopened.DirectoryPath, job.Id + ".h5");
+            var expected = await File.ReadAllBytesAsync(filePath);
+            await File.WriteAllBytesAsync(filePath, [1, 2], default);
+            var pending = Assert.IsType<Hdf5ArchiveJournal.Job>(await reopened.PendingUploadAsync(policy, default));
+            await Hdf5ArchiveWorker.SealAsync(reopened, pending, default);
+            Assert.Equal(expected, await File.ReadAllBytesAsync(filePath));
+            Assert.Equal(rows.Count, (await reopened.SamplesAsync(job.Id, default)).Count);
+            File.Delete(filePath);
+            Directory.Delete(reopened.DirectoryPath);
         }
         finally
         {
