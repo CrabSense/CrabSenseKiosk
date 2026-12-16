@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace CrabSenseKiosk.Services.WaterBench;
 
-// Volatile commissioning data only. Never enters water quality or NH3 evidence.
+// Raw diagnostic data. It stays separate from calibrated water quality and NH3 evidence.
 internal sealed class SensorDiagnosticCache
 {
     private const int MaxAge=3000;
@@ -20,7 +20,7 @@ internal sealed class SensorDiagnosticCache
         if(v.ValueKind==JsonValueKind.Null)return null;
         int n=v.GetInt32();if(n<0||n>max)throw new FormatException(key);return n;
     }
-    internal void Feed(string line,string expectedPeer,long now)
+    internal bool Feed(string line,string expectedPeer,long now)
     {
         try
         {
@@ -32,7 +32,7 @@ internal sealed class SensorDiagnosticCache
             if(e.TryGetProperty("link",out var link))
             {
                 if(link.ValueKind!=JsonValueKind.False||names.Length!=4)throw new FormatException();
-                _valid=false;return;
+                _valid=false;return false;
             }
             if(names.Length!=14||!string.Equals(e.GetProperty("peer").GetString(),expectedPeer,StringComparison.OrdinalIgnoreCase)||
                e.GetProperty("ph").ValueKind!=JsonValueKind.Null||e.GetProperty("tds_ppm").ValueKind!=JsonValueKind.Null||
@@ -48,17 +48,18 @@ internal sealed class SensorDiagnosticCache
                 _boot=boot;_seq=0;_valid=false;
             }
             if(seq<_seq)throw new FormatException();
-            if(!age.HasValue||seq==0){_valid=false;_seq=Math.Max(_seq,seq);return;}
-            if(seq==_seq)return; // duplicates never renew freshness
+            if(!age.HasValue||seq==0){_valid=false;_seq=Math.Max(_seq,seq);return false;}
+            if(seq==_seq)return false; // duplicates never renew freshness
             _seq=seq;_age=age.Value;_received=now;_phMv=ph;_tdsMv=tds;_rtd=rtd;_fault=fault;_valid=true;
+            return true;
         }
         catch(Exception ex) when(ex is JsonException or FormatException or InvalidOperationException or KeyNotFoundException or OverflowException or ArgumentException)
-        {_valid=false;}
+        {_valid=false;return false;}
     }
-    internal SensorDiagnosticUpload? Upload(long now,DateTimeOffset utc,Guid station,string peer)
+    internal SensorDiagnosticUpload? Upload(long now,DateTimeOffset utc,Guid station,string peer,bool requireStation=true)
     {
         long age=now-_received+_age;
-        return _valid&&age>=0&&age<MaxAge&&station!=Guid.Empty
+        return _valid&&age>=0&&age<MaxAge&&(!requireStation||station!=Guid.Empty)
             ?new(1,station,peer.ToLowerInvariant(),_boot,_seq,(int)age,utc,_phMv,_tdsMv,_rtd,_fault,false):null;
     }
     internal SensorDiagnosticUpload? UploadDue(long now,DateTimeOffset utc,Guid station,string peer)

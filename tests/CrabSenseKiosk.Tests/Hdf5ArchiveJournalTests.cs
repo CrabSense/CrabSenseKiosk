@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using CrabSenseKiosk.DTOs;
 using CrabSenseKiosk.Services;
+using CrabSenseKiosk.Services.Rail;
 using CrabSenseKiosk.Services.WaterBench;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
@@ -17,6 +18,70 @@ namespace CrabSenseKiosk.Tests;
 
 public sealed class Hdf5ArchiveJournalTests
 {
+    [Fact]
+    public async Task Stores_rail_and_raw_diagnostic_samples_and_persists_relay_change_detection()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        var dbPath = Path.Combine(root.FullName, "kiosk.db");
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["Kiosk:DataPath"] = dbPath }).Build();
+        var options = Options.Create(new EdgeGatewayOptions { KioskSecret = "test-key" });
+        var kioskId = Guid.NewGuid();
+        var policy = new Hdf5ArchiveJournal.Policy(kioskId, Guid.NewGuid(), true, true, false, 60, 8, 7,
+            IncludeWaterBench: true);
+        var now = DateTimeOffset.UtcNow;
+        var time = now.AddHours(-2).ToUnixTimeMilliseconds() / 3_600_000 * 3_600_000 + 900_000;
+        try
+        {
+            var journal = new Hdf5ArchiveJournal(configuration, options);
+            await journal.SetPolicyAsync(policy, default);
+            var outbox = new TelemetryOutbox(configuration, journal);
+            var snapshot = new TelemetrySnapshot("Rail-Profile", "aa:aa:aa:aa:aa:aa", null,
+                DateTimeOffset.FromUnixTimeMilliseconds(time).UtcDateTime,
+                [new() { SensorCode = "m1", Unit = "run", Value = 1, Pin = 1 }]);
+            await outbox.EnqueueAsync(snapshot);
+            await outbox.EnqueueAsync(snapshot, isRail: true);
+            var relayOff = new Hdf5ArchiveJournal.Sample(time, "relay", "relay-board", "relay.1", 0, "state", 1, "baseline");
+            await journal.StageControllerObservationsAsync([relayOff], default);
+            var reopened = new Hdf5ArchiveJournal(configuration, options);
+            await reopened.StageControllerObservationsAsync([relayOff with { EventId = "unchanged" }], default);
+            await reopened.StageControllerObservationsAsync([relayOff with { EventId = "switch", Value = 1 }], default);
+            await reopened.StageControllerObservationsAsync([relayOff with { EventId = "unchanged-again", Value = 1 }], default);
+
+            var observedAt = DateTimeOffset.FromUnixTimeMilliseconds(time);
+            using var recorder = new Hdf5ControllerArchive(reopened, NullLogger<Hdf5ControllerArchive>.Instance);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await recorder.StartAsync(timeout.Token);
+            try
+            {
+                recorder.ObserveRail("Rail-Profile", new BoardRail("moving", true, 125.5m, 20, null, null, null, true), observedAt);
+                recorder.ObserveRail("Unhomed-Rail", new BoardRail("idle", false, 999, 999, null, null, null, true), observedAt);
+                recorder.RecordWaterBenchDiagnostic(new(1, kioskId, "bench", 1, 1, 250, observedAt,
+                    1450, null, null, null, false));
+                while ((await reopened.GetStatusAsync(kioskId, timeout.Token)).QueuedSamples < 17)
+                    await Task.Delay(10, timeout.Token);
+            }
+            finally { await recorder.StopAsync(default); }
+
+            var job = Assert.IsType<Hdf5ArchiveJournal.Job>(await reopened.PrepareAsync(policy, now, default));
+            var samples = await reopened.SamplesAsync(job.Id, default);
+            Assert.Equal(17, samples.Count);
+            Assert.Equal(1, Assert.Single(samples.Where(x => x.SensorCode == "m1")).Value);
+            Assert.Equal(125.5, Assert.Single(samples.Where(x => x.SensorCode == "rail.position.x")).Value);
+            Assert.DoesNotContain(samples, x => x.DeviceCode == "Unhomed-Rail" && x.SensorCode.StartsWith("rail.position."));
+            var diagnostic = Assert.Single(samples.Where(x => x.Source == "waterbench-diagnostic"));
+            Assert.Equal("mV", diagnostic.Unit);
+            Assert.Equal(time - 250, diagnostic.TimeMs);
+            Assert.Equal("switch", Assert.Single(samples.Where(x => x.Source == "relay")).EventId);
+        }
+        finally
+        {
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath }.ToString());
+            SqliteConnection.ClearPool(db);
+            root.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public async Task Compressed_upload_clears_samples_only_after_a_matching_storage_receipt()
     {

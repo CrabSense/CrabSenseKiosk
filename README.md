@@ -127,7 +127,9 @@ CrabSenseIot (ESP32/sensors)
 - Worker Python/.NET trên mini-PC trại  
 - PureHDF ghi file cảm biến, Edge V2, UPS và số đo WaterBench bằng .NET. File đã đóng nằm trong thư mục `hdf5` cạnh SQLite hoặc ở đường dẫn máy đặt qua `Kiosk__Hdf5Directory`.
 - Edge V2 ghi mẫu đã đọc vào hàng đợi HDF5 trước khi gửi số đo lên BE. Chu kỳ đọc hiện vẫn cần cấu hình cảm biến từ BE.
+- Tùy chọn cảm biến lưu cả tọa độ X/Z khi RailCam đã đặt gốc, trạng thái ray, các mẫu động cơ `m1`, `m2`, `m3` và lần đổi bật/tắt relay từ phản hồi có chữ ký. Mẫu relay đầu tiên chỉ làm mốc so sánh.
 - Khi bật nguồn WaterBench cho Kiosk, worker nhập pH và nhiệt độ có trong hồ sơ mẫu NH3 của trạm đã cấu hình. Mỗi sự kiện chỉ được nhập một lần. Ảnh và hồ sơ WaterBench đầy đủ nằm trong kho WaterBench.
+- Chẩn đoán WaterBench ghi điện áp đầu dò pH/TDS, RTD thô và mã lỗi RTD từ bản tin hợp lệ. Các trường này giữ nguyên giá trị thô.
 - Offline-first queue + retry  
 
 ## Liên kết

@@ -20,6 +20,7 @@ public sealed class RailRunner
     private readonly ILogger<RailRunner> _logger;
     private readonly Func<DateTime> _now;
     private readonly Func<TimeSpan, CancellationToken, Task> _wait;
+    private readonly Hdf5ControllerArchive? _archive;
     private readonly ConcurrentDictionary<string, DateTime> _resendAfter = new(StringComparer.OrdinalIgnoreCase);
     // 2026-11-30 17:06 (+07): mất mạng hoặc lỗi chuyển động thì bắt đặt lại gốc, vì cụm camera có thể đã bị
     // di chuyển bằng tay mà mạch không biết.
@@ -33,8 +34,9 @@ public sealed class RailRunner
         IRailBoard board,
         RailSpool spool,
         IOptions<RailOptions> options,
-        ILogger<RailRunner> logger)
-        : this(backend, board, spool, options.Value, logger, () => DateTime.UtcNow, Task.Delay)
+        ILogger<RailRunner> logger,
+        Hdf5ControllerArchive? archive = null)
+        : this(backend, board, spool, options.Value, logger, () => DateTime.UtcNow, Task.Delay, archive)
     {
     }
 
@@ -45,7 +47,8 @@ public sealed class RailRunner
         RailOptions options,
         ILogger<RailRunner> logger,
         Func<DateTime> now,
-        Func<TimeSpan, CancellationToken, Task> wait)
+        Func<TimeSpan, CancellationToken, Task> wait,
+        Hdf5ControllerArchive? archive = null)
     {
         _backend = backend;
         _board = board;
@@ -54,6 +57,7 @@ public sealed class RailRunner
         _logger = logger;
         _now = now;
         _wait = wait;
+        _archive = archive;
     }
 
     private sealed class Run(string device, string url, RailJob job)
@@ -75,7 +79,7 @@ public sealed class RailRunner
 
     public async Task RunOnceAsync(string deviceCode, string url, CancellationToken ct)
     {
-        var state = await _board.StatusAsync(url, ct);
+        var state = await ObserveStatusAsync(deviceCode, url, ct);
         // Mạch chưa trả lời thì không nhận việc, để máy chủ hiện khung ray mất kết nối.
         // 2026-11-29 23:00 (+07): ảnh và báo cáo đang chờ vẫn được gửi.
         if (state is null)
@@ -279,7 +283,7 @@ public sealed class RailRunner
             await FinishAsync(run, "fail", null, reason, ct);
             return;
         }
-        var state = await _board.StatusAsync(run.Url, ct);
+        var state = await ObserveStatusAsync(run.Device, run.Url, ct);
         if (state is not { Homed: true })
         {
             await FinishAsync(run, "fail", null, "Mạch chưa xác nhận đã đặt gốc.", ct);
@@ -300,7 +304,7 @@ public sealed class RailRunner
             await FinishAsync(run, "fail", null, reason, ct);
             return;
         }
-        var state = await _board.StatusAsync(run.Url, ct);
+        var state = await ObserveStatusAsync(run.Device, run.Url, ct);
         if (state is null || state.Manual != release)
         {
             await FinishAsync(run, "fail", null, "Mạch chưa xác nhận đã đổi chế độ động cơ.", ct);
@@ -380,7 +384,7 @@ public sealed class RailRunner
             return;
         }
 
-        var before = await _board.StatusAsync(run.Url, ct);
+        var before = await ObserveStatusAsync(run.Device, run.Url, ct);
         if (before is { Camera: false })
         {
             await FinishAsync(run, "fail", null, Explain("camera"), ct);
@@ -505,7 +509,7 @@ public sealed class RailRunner
         while (true)
         {
             await _wait(TimeSpan.FromMilliseconds(Math.Max(50, _options.BoardPollMilliseconds)), ct);
-            var state = await _board.StatusAsync(run.Url, ct);
+            var state = await ObserveStatusAsync(run.Device, run.Url, ct);
             var now = _now();
             if (state is not null)
             {
@@ -569,7 +573,7 @@ public sealed class RailRunner
         for (var i = 0; i < 20; i++)
         {
             await _wait(TimeSpan.FromMilliseconds(Math.Max(50, _options.BoardPollMilliseconds)), ct);
-            var state = await _board.StatusAsync(run.Url, ct);
+            var state = await ObserveStatusAsync(run.Device, run.Url, ct);
             if (state is null || state.Moving)
                 continue;
             if (state.Homed)
@@ -579,11 +583,21 @@ public sealed class RailRunner
         }
     }
 
+    private async Task<BoardRail?> ObserveStatusAsync(string device, string url, CancellationToken ct)
+    {
+        var state = await _board.StatusAsync(url, ct);
+        _archive?.ObserveRail(device, state, new DateTimeOffset(_now().ToUniversalTime()));
+        return state;
+    }
+
     // Báo kết thúc một việc. Máy chủ không trả lời thì thử lại, quá hạn thì giữ lại để báo sau.
     private async Task FinishAsync(Run run, string evt, BoardRail? at, string? reason, CancellationToken ct)
     {
         if (evt is "fail" or "fault")
+        {
             _logger.LogWarning("Khung ray {Device}: {Event} - {Reason}", run.Device, evt, reason);
+            _archive?.RecordRailFailure(run.Device, evt, new DateTimeOffset(_now().ToUniversalTime()));
+        }
         // 2026-11-30 17:06 (+07): lỗi chuyển động (kẹt, mất mạch giữa đường) thì vị trí không còn đáng tin.
         if (evt == "fault")
             MustForget(run.Device);

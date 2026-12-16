@@ -19,6 +19,7 @@ public sealed partial class WaterBenchSession
     private long _wifiMasterPongAtMs, _wifiSlavePongAtMs;
     private (uint Id, TaskCompletionSource<ReceivedFrame> Completion)? _wifiProbe;
     private readonly SensorDiagnosticCache _sensorDiagnostic = new();
+    private readonly Hdf5ControllerArchive? _archive;
     private readonly Dictionary<uint,ImageLink> _links = new();
     private readonly Dictionary<uint,ReceivedFrame> _frames = new();
     private readonly Dictionary<uint,(string MediaId,string Analyte)> _saved = new();
@@ -51,9 +52,10 @@ public sealed partial class WaterBenchSession
     private static long NowMs => (long)(Stopwatch.GetTimestamp() * (1000.0 / Stopwatch.Frequency));
 
     internal BenchSyncQueue SyncQueue {get;}
-    internal WaterBenchSession(WaterBenchOptions options,EvidenceSpool spool)
+    internal WaterBenchSession(WaterBenchOptions options,EvidenceSpool spool,Hdf5ControllerArchive? archive=null)
     {
         (_options,_spool)=(options,spool);
+        _archive=archive;
         SyncQueue=new BenchSyncQueue(spool,options.BackendStationId);
         // Fail closed on EVERY supervised process start, even when the last write
         // was interrupted or the previous process could not persist a fault.
@@ -316,14 +318,14 @@ public sealed partial class WaterBenchSession
             if(_options.SensorDiagnosticsOnly)
             {
                 if(master&&_options.DiagnosticConfigurationValid&&line.StartsWith("SENSOR DIAG ",StringComparison.Ordinal))
-                    _sensorDiagnostic.Feed(line,_options.SensorPeerMac,NowMs);
+                    FeedDiagnostic(line,_options.SensorPeerMac);
                 return;
             }
             if(line.StartsWith("SENSOR DIAG ",StringComparison.Ordinal))
             {
                 if(!master&&_options.WifiSensorDiagnostics&&_options.DiagnosticConfigurationValid&&
                     _wifiSlaveWrite is not null&&Identified&&!_fault)
-                    _sensorDiagnostic.Feed(line,_options.DiagnosticPeer,NowMs);
+                    FeedDiagnostic(line,_options.DiagnosticPeer);
                 return;
             }
             try
@@ -568,6 +570,14 @@ public sealed partial class WaterBenchSession
     }
     internal void ResetSensorDiagnostics(){lock(_gate)_sensorDiagnostic.Reset();}
     public object SensorDiagnostics(){lock(_gate)return _sensorDiagnostic.Snapshot(NowMs);}
+    private void FeedDiagnostic(string line,string peer)
+    {
+        var now=NowMs;
+        if(_sensorDiagnostic.Feed(line,peer,now)&&_archive is not null&&
+            _sensorDiagnostic.Upload(now,DateTimeOffset.UtcNow,_options.BackendStationId,peer,requireStation:false) is {} sample)
+            _archive.RecordWaterBenchDiagnostic(sample);
+    }
+
     internal SensorDiagnosticUpload? DiagnosticUpload(){lock(_gate)return _options.DiagnosticConfigurationValid&&_options.EnableSensorDiagnosticSync
         ?_sensorDiagnostic.UploadDue(NowMs,DateTimeOffset.UtcNow,_options.BackendStationId,_options.DiagnosticPeer):null;}
     public object Snapshot()

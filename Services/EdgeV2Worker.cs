@@ -24,11 +24,13 @@ public sealed partial class EdgeV2Worker : BackgroundService
     private readonly ControllerEndpointRegistry? _endpoints;
     private readonly KioskMonitoringMetrics? _metrics;
     private readonly Hdf5ArchiveJournal? _archive;
+    private readonly Hdf5ControllerArchive? _controllerArchive;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     public EdgeV2Worker(IHttpClientFactory clients, IOptions<EdgeGatewayOptions> options, ILogger<EdgeV2Worker> log,
         ControllerEndpointRegistry? endpoints = null,KioskMonitoringMetrics? metrics=null,
-        Hdf5ArchiveJournal? archive = null)
-        => (_clients, _options, _log, _endpoints, _metrics, _archive) = (clients, options.Value, log, endpoints, metrics, archive);
+        Hdf5ArchiveJournal? archive = null, Hdf5ControllerArchive? controllerArchive = null)
+        => (_clients, _options, _log, _endpoints, _metrics, _archive, _controllerArchive) =
+            (clients, options.Value, log, endpoints, metrics, archive, controllerArchive);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -89,6 +91,7 @@ public sealed partial class EdgeV2Worker : BackgroundService
         if (channels.Count == 0 || channels.Any(ch => ch < 1 || ch > 32)
             || stateChannels.Length != channels.Count || !stateChannels.ToHashSet().SetEquals(channels))
             throw new InvalidOperationException("Signed capability/state mismatch.");
+        ArchiveRelayOutputs(d.DeviceCode, heartbeat.GetProperty("outputs"), channels);
         var accepted = await CloudAsync(client, cloud, d, HttpMethod.Post,
             "api/iot/controllers/capabilities", MonitorManifest(manifest,heartbeat), ct);
         var data = accepted.GetProperty("data");
@@ -148,6 +151,8 @@ public sealed partial class EdgeV2Worker : BackgroundService
             if (result.GetProperty("id").GetGuid() != id || result.GetProperty("deliveryAttemptId").GetGuid() != attempt
                 || result.GetProperty("commandSequence").GetInt64() != seq)
                 throw new InvalidOperationException("Command response mismatch.");
+            if (result.TryGetProperty("outputs", out var observed))
+                ArchiveRelayOutputs(d.DeviceCode, observed, channels);
             await AckAsync(client, cloud, d, id, attempt, result.GetProperty("success").GetBoolean(),
                 result.GetProperty("message").GetString() ?? "", ct);
             if (result.TryGetProperty("outputs", out _)) latest = result;
@@ -237,6 +242,24 @@ public sealed partial class EdgeV2Worker : BackgroundService
         bool success, string message, CancellationToken ct) =>
         CloudAsync(client, cloud, d, HttpMethod.Post, $"api/edge/commands/{id}/ack",
             new { status = success ? "acknowledged" : "failed", deliveryAttemptId = attempt, message }, ct);
+
+    private void ArchiveRelayOutputs(string deviceCode, JsonElement outputs, HashSet<int> channels)
+    {
+        if (_controllerArchive is null || outputs.ValueKind != JsonValueKind.Array || outputs.GetArrayLength() != channels.Count)
+            return;
+        var seen = new HashSet<int>();
+        var states = new List<(int Channel, bool On)>(channels.Count);
+        foreach (var output in outputs.EnumerateArray())
+        {
+            if (output.ValueKind != JsonValueKind.Object || !output.TryGetProperty("channel", out var channel)
+                || channel.ValueKind != JsonValueKind.Number || !channel.TryGetInt32(out var number)
+                || !channels.Contains(number) || !seen.Add(number)
+                || !output.TryGetProperty("on", out var on) || on.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                return;
+            states.Add((number, on.GetBoolean()));
+        }
+        _controllerArchive.ObserveRelays(deviceCode, states, DateTimeOffset.UtcNow);
+    }
 
     private async Task ReportStatesAsync(HttpClient client, Uri cloud, EdgeV2Device d, JsonElement result,
         HashSet<int> channels, HashSet<int> bound, long revision, CancellationToken ct)

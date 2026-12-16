@@ -61,7 +61,7 @@ public sealed class TelemetryController : ControllerBase
         if (isRailBoard && HttpContext.Connection.RemoteIpAddress is { } peer)
             payload.IpAddress = (peer.IsIPv4MappedToIPv6 ? peer.MapToIPv4() : peer).ToString();
         var snapshot = _telemetry.Store(payload);
-        _outbox.EnqueueAsync(snapshot).GetAwaiter().GetResult();
+        _outbox.EnqueueAsync(snapshot, isRail: isRailBoard).GetAwaiter().GetResult();
         _logger.LogInformation(
             "Received {ReadingCount} readings from ESP32 {Mac}",
             snapshot.Readings.Count,
