@@ -90,7 +90,7 @@ CrabSenseIot (ESP32/sensors)
       │  ingest + commands   │
       │  HDF5 → sync         │
       └──────────┬───────────┘
-                 │  POST /api/kiosk-archives/edge/files/{id}
+                 │  POST /api/kiosk-archives/edge/files/{id}/samples
                  │  (+ optional hot telemetry)
                  v
            CrabSenseBE (cloud)
@@ -118,7 +118,7 @@ CrabSenseIot (ESP32/sensors)
 
 ## API phía BE
 
-- `POST /api/kiosk-archives/edge/files/{id}` gửi file HDF5 bằng khóa Kiosk. Kiosk giữ file chờ cho tới khi BE xác nhận đúng ID và SHA-256.
+- `POST /api/kiosk-archives/edge/files/{id}/samples` gửi JSON mẫu nén gzip và SHA-256 file HDF5 bằng khóa Kiosk. Kiosk giữ file và các mẫu chờ khi mất mạng. BE tạo lại file và lưu MinIO. Khi BE xác nhận đúng ID và SHA-256, Kiosk xóa mẫu khỏi hàng đợi và giữ file theo thời hạn đã cấu hình.
 - `POST /api/iot/sensor-data` — hot path (tuỳ chọn)  
 - Device shadow / API key thiết bị (tuỳ chọn)  
 

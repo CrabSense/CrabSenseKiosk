@@ -1,3 +1,5 @@
+using System.IO.Compression;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
@@ -102,27 +104,65 @@ public sealed class Hdf5ArchiveWorker(
         await journal.CleanupAsync(policy, ct);
     }
 
-    private async Task RefreshPolicyAsync(HttpClient http, Uri root, string key, CancellationToken ct)
+    internal async Task RefreshPolicyAsync(HttpClient http, Uri root, string key, CancellationToken ct)
     {
         using var request = Request(HttpMethod.Get, root, "policy", key);
         using var response = await http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
         var reply = await response.Content.ReadFromJsonAsync<Reply<CloudPolicy>>(cancellationToken: ct);
-        if (reply is not { Success: true, Data: { } policy } || policy.KioskId == Guid.Empty
-            || policy.IntervalMinutes is not (5 or 15 or 30 or 60 or 120 or 360 or 720 or 1440)
+        if (reply is not { Success: true, Data: { } policy } || policy.KioskId == Guid.Empty)
+            throw new InvalidDataException("Không đọc được cấu hình HDF5 của Kiosk.");
+        if (policy.IntervalMinutes is not (5 or 15 or 30 or 60 or 120 or 360 or 720 or 1440)
             || policy.MaxFileMiB is < 1 or > 32 || policy.KeepLocalDays is < 1 or > 90)
-            throw new InvalidDataException("Cấu hình HDF5 của Kiosk không hợp lệ.");
-        if (policy.Enabled)
-            Directory.CreateDirectory(journal.DirectoryPath);
-        await journal.SetPolicyAsync(new(policy.KioskId, policy.Version, policy.Enabled, policy.IncludeSensors,
-            policy.IncludeUps, policy.IntervalMinutes, policy.MaxFileMiB, policy.KeepLocalDays,
-            policy.TestFileReceived ? null : policy.RequestedSealId, policy.IncludeWaterBench), ct);
+        {
+            await ReportFailureAsync("invalid-policy");
+            return;
+        }
+        try
+        {
+            if (policy.Enabled)
+            {
+                Directory.CreateDirectory(journal.DirectoryPath);
+                using var probe = new FileStream(Path.Combine(journal.DirectoryPath, ".probe-" + Guid.NewGuid().ToString("N")),
+                    FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.DeleteOnClose);
+                probe.WriteByte(0);
+                probe.Flush(flushToDisk: true);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            await ReportFailureAsync("archive-directory");
+            return;
+        }
+        Hdf5ArchiveJournal.Status status;
+        try
+        {
+            await journal.SetPolicyAsync(new(policy.KioskId, policy.Version, policy.Enabled, policy.IncludeSensors,
+                policy.IncludeUps, policy.IntervalMinutes, policy.MaxFileMiB, policy.KeepLocalDays,
+                policy.TestFileReceived ? null : policy.RequestedSealId, policy.IncludeWaterBench), ct);
+            status = await journal.GetStatusAsync(policy.KioskId, ct);
+        }
+        catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException)
+        {
+            await ReportFailureAsync("local-database");
+            return;
+        }
         if (policy.Version != Guid.Empty)
         {
-            var status = await journal.GetStatusAsync(policy.KioskId, ct);
             using var report = Request(HttpMethod.Post, root, "applied", key);
             report.Content = JsonContent.Create(new { policy.Version, status.PendingFiles, status.QueuedSamples,
                 status.LocalFreeBytes, status.OldestSampleAt, status.LastUploadAt });
+            using var acknowledged = await http.SendAsync(report, ct);
+            acknowledged.EnsureSuccessStatusCode();
+        }
+
+        async Task ReportFailureAsync(string code)
+        {
+            logger.LogWarning("Kiosk không áp dụng được cấu hình HDF5 {Version}: {Code}", policy.Version, code);
+            if (policy.Version == Guid.Empty)
+                return;
+            using var report = Request(HttpMethod.Post, root, "apply-failure", key);
+            report.Content = JsonContent.Create(new { policy.Version, Code = code });
             using var acknowledged = await http.SendAsync(report, ct);
             acknowledged.EnsureSuccessStatusCode();
         }
@@ -213,22 +253,25 @@ public sealed class Hdf5ArchiveWorker(
         await journal.SealAsync(job.Id, ct);
     }
 
-    private async Task<bool> UploadAsync(HttpClient http, Uri root, string key,
+    internal async Task<bool> UploadAsync(HttpClient http, Uri root, string key,
         Hdf5ArchiveJournal.Job job, CancellationToken ct)
     {
         var path = Path.Combine(journal.DirectoryPath, job.Id + ".h5");
         if (!File.Exists(path))
             await SealAsync(job, ct);
-        await using var file = File.OpenRead(path);
-        var digest = Convert.ToHexString(await SHA256.HashDataAsync(file, ct)).ToLowerInvariant();
-        file.Position = 0;
-        using var request = Request(HttpMethod.Post, root, $"files/{job.Id}", key);
-        using var content = new MultipartFormDataContent();
-        content.Add(new StringContent(digest), "sha256");
-        content.Add(new StreamContent(file), "file", job.Id + ".h5");
-        content.Add(new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(await journal.SamplesAsync(job.Id, ct), SampleJson)),
-            "samples", "samples.json");
-        request.Content = content;
+        string digest;
+        await using (var file = File.OpenRead(path))
+            digest = Convert.ToHexString(await SHA256.HashDataAsync(file, ct)).ToLowerInvariant();
+        var samples = await journal.SamplesAsync(job.Id, ct);
+        await using var compressed = new MemoryStream();
+        await using (var gzip = new GZipStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
+            await JsonSerializer.SerializeAsync(gzip, samples, SampleJson, ct);
+        compressed.Position = 0;
+
+        using var request = Request(HttpMethod.Post, root, $"files/{job.Id}/samples", key);
+        request.Headers.Add("X-Hdf5-Sha256", digest);
+        request.Content = new StreamContent(compressed);
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/gzip");
         using var response = await http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
         var reply = await response.Content.ReadFromJsonAsync<Reply<Receipt>>(cancellationToken: ct);
