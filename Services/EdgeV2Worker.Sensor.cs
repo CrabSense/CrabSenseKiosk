@@ -70,10 +70,24 @@ public sealed partial class EdgeV2Worker
                 var sample = await ReadSensorAsync(client, device, revision, sensor, ct);
                 if (sample.Success)
                 {
+                    var eventId = Guid.NewGuid().ToString("N");
+                    var sensorCode = SensorText(sensor, "sensorCode")!;
+                    if (_archive is not null)
+                    {
+                        try
+                        {
+                            await _archive.StageEdgeV2Async(new(sample.MeasuredAt!.Value.ToUnixTimeMilliseconds(), "edge-v2",
+                                device.DeviceCode, sensorCode, (double)sample.Value!.Value, sample.Unit!, -1, eventId), ct);
+                        }
+                        catch (Microsoft.Data.Sqlite.SqliteException ex)
+                        {
+                            _log.LogWarning("Chưa lưu được mẫu Edge V2 của {Code} vào HDF5: {Error}", device.DeviceCode, ex.SqliteErrorCode);
+                        }
+                    }
                     await CloudAsync(client, cloud, device, HttpMethod.Post, "api/iot/sensor-data", new {
-                        deviceCode = device.DeviceCode, sensorCode = SensorText(sensor, "sensorCode"),
+                        deviceCode = device.DeviceCode, sensorCode,
                         value = sample.Value, unit = sample.Unit, measuredAt = sample.MeasuredAt,
-                        eventId = Guid.NewGuid().ToString("N")
+                        eventId
                     }, ct);
                     _sensorSchedule[key] = new(version, DateTimeOffset.UtcNow.AddSeconds(interval));
                     var applied = sensor.TryGetProperty("appliedConfigurationVersion", out var a) && a.ValueKind == JsonValueKind.Number ? a.GetInt32() : 0;

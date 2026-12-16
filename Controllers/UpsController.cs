@@ -56,7 +56,7 @@ public sealed class UpsController : ControllerBase
             }).ToArray());
 
         _ups.Store(payload);
-        await _outbox.EnqueueAsync(snapshot, ct);
+        await _outbox.EnqueueAsync(snapshot, ct, isUps: true);
 
         _logger.LogInformation(
             "Received {ReadingCount} UPS readings from {DeviceCode}",

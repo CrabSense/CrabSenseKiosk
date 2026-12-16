@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Options;
 
@@ -14,6 +15,18 @@ public sealed class EdgeCommandWorker : BackgroundService
     private readonly TelemetryOutbox _outbox;
     private readonly Dictionary<string, DateTime> _lastForwarded = new(StringComparer.OrdinalIgnoreCase);
     private DateTime _lastHeartbeat = DateTime.MinValue;
+    private long _lastOutboxId;
+
+    private sealed record BatchMeasurement(
+        string DeviceCode, string SensorCode, double Value, string Unit,
+        DateTime MeasuredAt, string? IpAddress, string EventId)
+    {
+        [JsonIgnore]
+        public TelemetryReceiptKey Key => new(EventId, SensorCode);
+    }
+
+    private sealed record BatchResult(bool Success, List<MeasurementResult?>? Data);
+    private sealed record MeasurementResult(string? EventId, string? SensorCode, bool Success);
 
     public EdgeCommandWorker(
         ITelemetryService telemetry,
@@ -122,69 +135,95 @@ public sealed class EdgeCommandWorker : BackgroundService
 
     }
 
-    private async Task SyncTelemetryAsync(string backend, CancellationToken ct)
+    internal async Task SyncTelemetryAsync(string backend, CancellationToken ct)
     {
-        var pending = await _outbox.PendingAsync(100, ct);
+        var pending = await _outbox.PendingAsync(100, _lastOutboxId, ct);
+        if (pending.Count == 0 && _lastOutboxId != 0)
+            pending = await _outbox.PendingAsync(100, ct: ct);
         if (pending.Count == 0)
             return;
+        _lastOutboxId = pending[^1].Id;
+
         _logger.LogInformation(
             "Telemetry sync: {SnapshotCount} snapshot(s), {ReadingCount} reading(s), pending queue active",
             pending.Count,
-            pending.Sum(item => item.Snapshot.Readings.Count));
+            pending.Sum(item => item.Readings.Count));
 
         var measurements = pending
-            .SelectMany(item => item.Snapshot.Readings
-            .Where(reading => !string.Equals(reading.Unit, "run", StringComparison.OrdinalIgnoreCase))
-            .Select(reading => new
-            {
-                deviceCode = item.Snapshot.DeviceCode,
-                sensorCode = string.IsNullOrWhiteSpace(reading.SensorCode)
-                    ? $"float_{reading.Pin}"
-                    : reading.SensorCode,
-                value = reading.Value,
-                unit = string.IsNullOrWhiteSpace(reading.Unit) ? "state" : reading.Unit,
-                measuredAt = item.Snapshot.ReceivedAt,
-                ipAddress = item.Snapshot.IpAddress,
-                eventId = item.EventId
-            }))
-            .ToList();
-
-        var extras = measurements
-            .Where(m => m.sensorCode is "meter_min" or "meter_c")
-            .ToList();
-        var main = measurements.Except(extras).ToList();
-        if (main.Count == 0 && extras.Count == 0)
-        {
-            foreach (var item in pending)
-                await _outbox.RemoveAsync(item.Id, ct);
-            return;
-        }
+            .SelectMany(item => item.Readings.Select(reading => new BatchMeasurement(
+                item.Snapshot.DeviceCode, reading.Key.SensorCode, reading.Reading.Value,
+                string.IsNullOrWhiteSpace(reading.Reading.Unit) ? "state" : reading.Reading.Unit,
+                item.Snapshot.ReceivedAt, item.Snapshot.IpAddress, reading.Key.EventId)));
+        // The BE authenticates a single device per batch and rejects unknown sensors before saving any item.
+        var batches = measurements.GroupBy(item => (item.DeviceCode, item.SensorCode))
+            .SelectMany(group => group.Chunk(1000));
+        var confirmed = new HashSet<TelemetryReceiptKey>();
         var client = _httpClients.CreateClient();
 
-        using var response = await PostTelemetryAsync(
-            client, $"{backend}/api/iot/sensor-data/batch", new { measurements = main }, ct);
-        if (!response.IsSuccessStatusCode)
+        try
         {
-            _logger.LogWarning("Offline telemetry batch failed: {StatusCode}", response.StatusCode);
-            return;
+            foreach (var batch in batches)
+                await SyncTelemetryBatchAsync(client, backend, batch, confirmed, ct);
         }
-
-        if (extras.Count > 0)
+        catch (Exception ex) when (ex is HttpRequestException
+            || ex is OperationCanceledException && !ct.IsCancellationRequested)
         {
-            using var extraResponse = await PostTelemetryAsync(
-                client, $"{backend}/api/iot/sensor-data/batch", new { measurements = extras }, ct);
-            if (!extraResponse.IsSuccessStatusCode)
-            {
-                _logger.LogWarning("Offline meter batch failed: {StatusCode}", extraResponse.StatusCode);
-                return;
-            }
+            _logger.LogWarning("Offline telemetry connection unavailable: {Message}", ex.Message);
         }
 
         foreach (var item in pending)
-            await _outbox.RemoveAsync(item.Id, ct);
-        _logger.LogInformation(
-            "Telemetry batch accepted by BE; removed {SnapshotCount} snapshot(s) from local queue",
-            pending.Count);
+            await _outbox.AcknowledgeAsync(item, confirmed, ct);
+        _logger.LogInformation("BE confirmed {ReadingCount} offline reading(s)", confirmed.Count);
+    }
+
+    private async Task SyncTelemetryBatchAsync(
+        HttpClient client, string backend, BatchMeasurement[] batch,
+        HashSet<TelemetryReceiptKey> confirmed, CancellationToken ct)
+    {
+        // BE stops a batch at its first failed item. Give the remaining items a second pass.
+        for (var attempt = 0; attempt < 2 && batch.Length > 0; attempt++)
+        {
+            using var response = await PostTelemetryAsync(
+                client, $"{backend}/api/iot/sensor-data/batch", new { measurements = batch }, ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Offline telemetry batch failed for {DeviceCode}/{SensorCode}: {StatusCode}",
+                    batch[0].DeviceCode, batch[0].SensorCode, response.StatusCode);
+                return;
+            }
+
+            BatchResult? result;
+            try { result = await response.Content.ReadFromJsonAsync<BatchResult>(cancellationToken: ct); }
+            catch (JsonException)
+            {
+                _logger.LogWarning("BE returned an unreadable offline telemetry receipt");
+                return;
+            }
+
+            if (result is not { Success: true, Data: { } data })
+                return;
+
+            var receipts = data.OfType<MeasurementResult>()
+                .Where(receipt => !string.IsNullOrWhiteSpace(receipt.EventId)
+                    && !string.IsNullOrWhiteSpace(receipt.SensorCode))
+                .ToLookup(receipt => new TelemetryReceiptKey(receipt.EventId!, receipt.SensorCode!));
+            foreach (var sample in batch)
+            {
+                var matching = receipts[sample.Key];
+                if (matching.Count() == 1 && matching.Single().Success)
+                    confirmed.Add(sample.Key);
+            }
+
+            var firstUnconfirmed = Array.FindIndex(batch, sample => !confirmed.Contains(sample.Key));
+            if (firstUnconfirmed < 0)
+                return;
+
+            _logger.LogWarning("{Count} offline reading(s) still waiting for confirmation for {DeviceCode}/{SensorCode}",
+                batch.Count(sample => !confirmed.Contains(sample.Key)), batch[0].DeviceCode, batch[0].SensorCode);
+            if (batch.Length != data.Count || batch.Any(sample => receipts[sample.Key].Count() != 1))
+                return;
+            batch = batch[(firstUnconfirmed + 1)..].Where(sample => !confirmed.Contains(sample.Key)).ToArray();
+        }
     }
 
     private async Task<bool> ForwardTelemetryAsync(

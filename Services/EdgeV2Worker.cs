@@ -23,10 +23,12 @@ public sealed partial class EdgeV2Worker : BackgroundService
     private readonly ILogger<EdgeV2Worker> _log;
     private readonly ControllerEndpointRegistry? _endpoints;
     private readonly KioskMonitoringMetrics? _metrics;
+    private readonly Hdf5ArchiveJournal? _archive;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     public EdgeV2Worker(IHttpClientFactory clients, IOptions<EdgeGatewayOptions> options, ILogger<EdgeV2Worker> log,
-        ControllerEndpointRegistry? endpoints = null,KioskMonitoringMetrics? metrics=null)
-        => (_clients, _options, _log, _endpoints, _metrics) = (clients, options.Value, log, endpoints,metrics);
+        ControllerEndpointRegistry? endpoints = null,KioskMonitoringMetrics? metrics=null,
+        Hdf5ArchiveJournal? archive = null)
+        => (_clients, _options, _log, _endpoints, _metrics, _archive) = (clients, options.Value, log, endpoints, metrics, archive);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

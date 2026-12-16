@@ -90,7 +90,7 @@ CrabSenseIot (ESP32/sensors)
       │  ingest + commands   │
       │  HDF5 → sync         │
       └──────────┬───────────┘
-                 │  POST /api/sync/hdf5
+                 │  POST /api/kiosk-archives/edge/files/{id}
                  │  (+ optional hot telemetry)
                  v
            CrabSenseBE (cloud)
@@ -118,14 +118,16 @@ CrabSenseIot (ESP32/sensors)
 
 ## API phía BE
 
-- `POST /api/sync/hdf5` — file HDF5 + metadata  
+- `POST /api/kiosk-archives/edge/files/{id}` gửi file HDF5 bằng khóa Kiosk. Kiosk giữ file chờ cho tới khi BE xác nhận đúng ID và SHA-256.
 - `POST /api/iot/sensor-data` — hot path (tuỳ chọn)  
 - Device shadow / API key thiết bị (tuỳ chọn)  
 
 ## Stack đề xuất
 
 - Worker Python/.NET trên mini-PC trại  
-- `h5py` + volume `/data/hdf5`  
+- PureHDF ghi file cảm biến, Edge V2, UPS và số đo WaterBench bằng .NET. File đã đóng nằm trong thư mục `hdf5` cạnh SQLite hoặc ở đường dẫn máy đặt qua `Kiosk__Hdf5Directory`.
+- Edge V2 ghi mẫu đã đọc vào hàng đợi HDF5 trước khi gửi số đo lên BE. Chu kỳ đọc hiện vẫn cần cấu hình cảm biến từ BE.
+- Khi bật nguồn WaterBench cho Kiosk, worker nhập pH và nhiệt độ có trong hồ sơ mẫu NH3 của trạm đã cấu hình. Mỗi sự kiện chỉ được nhập một lần. Ảnh và hồ sơ WaterBench đầy đủ nằm trong kho WaterBench.
 - Offline-first queue + retry  
 
 ## Liên kết

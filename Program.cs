@@ -83,6 +83,10 @@ try
     builder.Services.AddSingleton<ITelemetryService, TelemetryService>();
     builder.Services.AddSingleton<UpsTelemetryService>();
     builder.Services.AddSingleton<TelemetryOutbox>();
+    builder.Services.AddSingleton<Hdf5ArchiveJournal>();
+    builder.Services.AddHostedService<Hdf5ArchiveWorker>();
+    builder.Services.AddHttpClient("kiosk-hdf5")
+        .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
     builder.Services.AddSingleton<IControllerRegistry, ControllerRegistry>();
     builder.Services.AddSingleton<ControllerEndpointRegistry>();
     builder.Services.AddHostedService<EdgeCommandWorker>();
