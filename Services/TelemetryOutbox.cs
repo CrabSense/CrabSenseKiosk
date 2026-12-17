@@ -30,7 +30,7 @@ public sealed class TelemetryOutbox
         Initialize();
     }
 
-    public async Task EnqueueAsync(TelemetrySnapshot snapshot, CancellationToken ct = default, bool isUps = false)
+    public async Task EnqueueAsync(TelemetrySnapshot snapshot, CancellationToken ct = default, bool isUps = false, bool isRail = false)
     {
         await _gate.WaitAsync(ct);
         try
@@ -50,7 +50,7 @@ public sealed class TelemetryOutbox
             cmd.Parameters.AddWithValue("$created", snapshot.ReceivedAt.ToString("O"));
             await cmd.ExecuteNonQueryAsync(ct);
             if (_archive is not null)
-                await _archive.StageAsync(db, transaction, snapshot, eventId, isUps, ct);
+                await _archive.StageAsync(db, transaction, snapshot, eventId, isUps, ct, isRail);
             await transaction.CommitAsync(ct);
         }
         finally { _gate.Release(); }

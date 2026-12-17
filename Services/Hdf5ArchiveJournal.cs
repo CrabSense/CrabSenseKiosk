@@ -46,6 +46,9 @@ public sealed class Hdf5ArchiveJournal
                 id TEXT PRIMARY KEY, attempts INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS hdf5_waterbench_events (
                 kiosk TEXT NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(kiosk, event_id));
+            CREATE TABLE IF NOT EXISTS hdf5_relay_state (
+                kiosk TEXT NOT NULL, device TEXT COLLATE NOCASE NOT NULL, pin INTEGER NOT NULL, value INTEGER NOT NULL,
+                PRIMARY KEY(kiosk, device, pin));
             """;
         schema.ExecuteNonQuery();
     }
@@ -87,18 +90,19 @@ public sealed class Hdf5ArchiveJournal
     }
 
     internal async Task StageAsync(SqliteConnection db, SqliteTransaction tx, TelemetrySnapshot snapshot,
-        string eventId, bool isUps, CancellationToken ct)
+        string eventId, bool isUps, CancellationToken ct, bool isRail = false)
     {
         var policy = await ReadPolicyAsync(db, tx, ct);
         if (policy is not { Enabled: true } || (isUps ? !policy.IncludeUps : !policy.IncludeSensors))
             return;
 
         var time = new DateTimeOffset(snapshot.ReceivedAt.ToUniversalTime()).ToUnixTimeMilliseconds();
-        var samples = snapshot.Readings
-            .Where(r => !string.Equals(r.Unit, "run", StringComparison.OrdinalIgnoreCase))
-            .Select((r, index) => new Sample(time, isUps ? "ups" : "sensor", snapshot.DeviceCode,
-                string.IsNullOrWhiteSpace(r.SensorCode) ? $"float_{r.Pin}" : r.SensorCode.Trim(),
-                r.Value, r.Unit ?? "", r.Pin, $"{eventId}-{index}"));
+        var samples = snapshot.Readings.Select((r, index) => (Reading: r, Index: index,
+                Motor: string.Equals(r.Unit, "run", StringComparison.OrdinalIgnoreCase)))
+            .Where(item => !item.Motor || (isRail && item.Reading.SensorCode is "m1" or "m2" or "m3"))
+            .Select(item => new Sample(time, item.Motor ? "rail" : isUps ? "ups" : "sensor", snapshot.DeviceCode,
+                string.IsNullOrWhiteSpace(item.Reading.SensorCode) ? $"float_{item.Reading.Pin}" : item.Reading.SensorCode.Trim(),
+                item.Reading.Value, item.Reading.Unit ?? "", item.Reading.Pin, $"{eventId}-{item.Index}"));
         await InsertSamplesAsync(db, tx, policy, time, samples, ct);
     }
 
@@ -109,6 +113,61 @@ public sealed class Hdf5ArchiveJournal
         if (await ReadPolicyAsync(db, tx, ct) is { Enabled: true, IncludeSensors: true } policy)
             await InsertSamplesAsync(db, tx, policy, sample.TimeMs, [sample], ct);
         await tx.CommitAsync(ct);
+    }
+
+    internal async Task StageControllerObservationsAsync(IReadOnlyList<Sample> samples, CancellationToken ct)
+    {
+        if (samples.Count == 0)
+            return;
+        await using var db = Open();
+        await using var tx = db.BeginTransaction();
+        var policy = await ReadPolicyAsync(db, tx, ct);
+        if (policy is null)
+            return;
+
+        var source = samples[0].Source;
+        if (source == "relay")
+        {
+            var changes = await RelayChangesAsync(db, tx, policy.KioskId, samples, ct);
+            if (policy.Enabled && policy.IncludeSensors && changes.Count > 0)
+                await InsertSamplesAsync(db, tx, policy, samples[0].TimeMs, changes, ct);
+        }
+        else if (policy.Enabled && (source == "rail" && policy.IncludeSensors
+            || source == "waterbench-diagnostic" && policy.IncludeWaterBench))
+        {
+            await InsertSamplesAsync(db, tx, policy, samples[0].TimeMs, samples, ct);
+        }
+        await tx.CommitAsync(ct);
+    }
+
+    private static async Task<List<Sample>> RelayChangesAsync(SqliteConnection db, SqliteTransaction tx,
+        Guid kioskId, IReadOnlyList<Sample> samples, CancellationToken ct)
+    {
+        var changes = new List<Sample>();
+        foreach (var sample in samples)
+        {
+            await using var command = db.CreateCommand();
+            command.Transaction = tx;
+            command.Parameters.AddWithValue("$kiosk", kioskId.ToString("N"));
+            command.Parameters.AddWithValue("$device", sample.DeviceCode);
+            command.Parameters.AddWithValue("$pin", sample.Pin);
+            command.CommandText = """
+                SELECT value FROM hdf5_relay_state WHERE kiosk = $kiosk AND device = $device AND pin = $pin;
+                """;
+            var before = (long?)await command.ExecuteScalarAsync(ct);
+            var current = (long)sample.Value;
+            if (before == current)
+                continue;
+            command.CommandText = """
+                INSERT INTO hdf5_relay_state(kiosk, device, pin, value) VALUES ($kiosk, $device, $pin, $value)
+                ON CONFLICT(kiosk, device, pin) DO UPDATE SET value = excluded.value;
+                """;
+            command.Parameters.AddWithValue("$value", current);
+            await command.ExecuteNonQueryAsync(ct);
+            if (before.HasValue)
+                changes.Add(sample);
+        }
+        return changes;
     }
 
     internal async Task<HashSet<Guid>> WaterBenchEventsAsync(Guid kioskId, CancellationToken ct, Guid[]? candidates = null)

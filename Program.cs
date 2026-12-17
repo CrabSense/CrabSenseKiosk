@@ -85,6 +85,8 @@ try
     builder.Services.AddSingleton<TelemetryOutbox>();
     builder.Services.AddSingleton<Hdf5ArchiveJournal>();
     builder.Services.AddHostedService<Hdf5ArchiveWorker>();
+    builder.Services.AddSingleton<Hdf5ControllerArchive>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<Hdf5ControllerArchive>());
     builder.Services.AddHttpClient("kiosk-hdf5")
         .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
     builder.Services.AddSingleton<IControllerRegistry, ControllerRegistry>();
@@ -121,7 +123,8 @@ try
     {
         var options = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<WaterBenchOptions>>().Value;
         return new WaterBenchSession(options,new EvidenceSpool(
-            Path.Combine(builder.Environment.ContentRootPath,options.EvidenceDirectory),options.MaxSpoolBytes,options.MaxSpoolFiles));
+            Path.Combine(builder.Environment.ContentRootPath,options.EvidenceDirectory),options.MaxSpoolBytes,options.MaxSpoolFiles),
+            sp.GetRequiredService<Hdf5ControllerArchive>());
     });
     builder.Services.AddSingleton<BenchSchedule>(sp =>
     {
