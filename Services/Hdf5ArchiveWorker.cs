@@ -318,20 +318,24 @@ public sealed class Hdf5ArchiveWorker(
             return data;
         }
 
+        var measurements = new H5Group
+        {
+            ["time_unix_ms"] = samples.Select(x => x.TimeMs).ToArray(),
+            ["value"] = samples.Select(x => x.Value).ToArray(),
+            ["pin"] = samples.Select(x => x.Pin).ToArray(),
+            ["source"] = Text(x => x.Source),
+            ["device_code"] = Text(x => x.DeviceCode),
+            ["sensor_code"] = Text(x => x.SensorCode),
+            ["unit"] = Text(x => x.Unit),
+            ["event_id"] = Text(x => x.EventId)
+        };
+        var hasDetail = samples.Any(x => !string.IsNullOrEmpty(x.Detail));
+        if (hasDetail)
+            measurements["detail"] = Text(x => x.Detail ?? "");
         var file = new H5File
         {
-            ["schema_version"] = 1,
-            ["measurements"] = new H5Group
-            {
-                ["time_unix_ms"] = samples.Select(x => x.TimeMs).ToArray(),
-                ["value"] = samples.Select(x => x.Value).ToArray(),
-                ["pin"] = samples.Select(x => x.Pin).ToArray(),
-                ["source"] = Text(x => x.Source),
-                ["device_code"] = Text(x => x.DeviceCode),
-                ["sensor_code"] = Text(x => x.SensorCode),
-                ["unit"] = Text(x => x.Unit),
-                ["event_id"] = Text(x => x.EventId)
-            }
+            ["schema_version"] = hasDetail ? 2 : 1,
+            ["measurements"] = measurements
         };
         file.Write(path);
     }

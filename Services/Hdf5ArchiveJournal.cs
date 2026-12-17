@@ -13,7 +13,7 @@ public sealed class Hdf5ArchiveJournal
         bool IncludeUps, int IntervalMinutes, int MaxFileMiB, int KeepLocalDays, Guid? TestFileId = null,
         bool IncludeWaterBench = false);
     internal sealed record Sample(long TimeMs, string Source, string DeviceCode,
-        string SensorCode, double Value, string Unit, int Pin, string EventId);
+        string SensorCode, double Value, string Unit, int Pin, string EventId, string? Detail = null);
     internal sealed record Job(string Id, int MaxFileMiB, bool Sealed);
     internal sealed record Status(int PendingFiles, long QueuedSamples, long? LocalFreeBytes,
         DateTimeOffset? OldestSampleAt, DateTimeOffset? LastUploadAt);

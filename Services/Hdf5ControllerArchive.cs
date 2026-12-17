@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text;
 using System.Threading.Channels;
 using CrabSenseKiosk.Services.Rail;
 using CrabSenseKiosk.Services.WaterBench;
@@ -21,9 +22,11 @@ public sealed class Hdf5ControllerArchive(Hdf5ArchiveJournal journal, ILogger<Hd
             return;
 
         var prior = previous?.State;
+        var commandChanged = state is not null &&
+            (state.LastId, state.Result) != (prior?.LastId, prior?.Result);
         var transition = !hadPrevious || (state is null) != (prior is null) ||
             (state?.State, state?.Homed, state?.Manual, state?.Error, state?.Camera) !=
-            (prior?.State, prior?.Homed, prior?.Manual, prior?.Error, prior?.Camera);
+            (prior?.State, prior?.Homed, prior?.Manual, prior?.Error, prior?.Camera) || commandChanged;
         var positionChanged = state is { Homed: true } &&
             (prior is null || state.X != prior.X || state.Z != prior.Z);
         var elapsed = previous is null ? TimeSpan.Zero : at - previous.RecordedAt;
@@ -33,14 +36,19 @@ public sealed class Hdf5ControllerArchive(Hdf5ArchiveJournal journal, ILogger<Hd
 
         var id = Guid.NewGuid().ToString("N");
         var ms = at.ToUnixTimeMilliseconds();
-        var rows = new List<Hdf5ArchiveJournal.Sample> { Row("rail.connected", state is null ? 0 : 1) };
+        var rows = new List<Hdf5ArchiveJournal.Sample>
+            { Row("rail.connected", state is null ? 0 : 1, detail: state?.State) };
         if (state is not null)
         {
             rows.Add(Row("rail.homed", state.Homed ? 1 : 0));
             rows.Add(Row("rail.moving", state.Moving ? 1 : 0));
             rows.Add(Row("rail.manual", state.Manual ? 1 : 0));
             rows.Add(Row("rail.camera", state.Camera ? 1 : 0));
-            rows.Add(Row("rail.board_fault", string.IsNullOrWhiteSpace(state.Error) ? 0 : 1));
+            rows.Add(Row("rail.board_fault", string.IsNullOrWhiteSpace(state.Error) ? 0 : 1, detail: state.Error));
+            if (commandChanged && !string.IsNullOrWhiteSpace(state.LastId))
+                rows.Add(Row("rail.command.id", 1, "text", state.LastId));
+            if (commandChanged && !string.IsNullOrWhiteSpace(state.Result))
+                rows.Add(Row("rail.command.result", 1, "text", state.Result));
             if (state.Homed)
             {
                 rows.Add(Row("rail.position.x", (double)state.X, "mm"));
@@ -50,8 +58,26 @@ public sealed class Hdf5ControllerArchive(Hdf5ArchiveJournal journal, ILogger<Hd
         if (Enqueue(rows.ToArray()))
             _rail[deviceCode] = new(state, at);
 
-        Hdf5ArchiveJournal.Sample Row(string field, double value, string unit = "state") =>
-            new(ms, "rail", deviceCode, field, value, unit, -1, id);
+        Hdf5ArchiveJournal.Sample Row(string field, double value, string unit = "state", string? detail = null) =>
+            new(ms, "rail", deviceCode, field, value, unit, -1, id, ArchiveDetail(detail));
+    }
+
+    private static string? ArchiveDetail(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return null;
+        var result = new StringBuilder();
+        var bytes = 0;
+        foreach (var rune in text.Trim().EnumerateRunes())
+        {
+            if (Rune.IsControl(rune))
+                continue;
+            if (bytes + rune.Utf8SequenceLength > 256)
+                break;
+            result.Append(rune.ToString());
+            bytes += rune.Utf8SequenceLength;
+        }
+        return result.Length > 0 ? result.ToString() : null;
     }
 
     internal void RecordRailFailure(string deviceCode, string outcome, DateTimeOffset at) =>
@@ -75,6 +101,8 @@ public sealed class Hdf5ControllerArchive(Hdf5ArchiveJournal journal, ILogger<Hd
         Add("diagnostic.tds_pin_mv", sample.TdsPinMv, "mV");
         Add("diagnostic.rtd_raw", sample.RtdRaw, "raw");
         Add("diagnostic.rtd_fault", sample.RtdFault, "code");
+        Add("diagnostic.calibrated", sample.Calibrated ? 1 : 0, "state");
+        Add("diagnostic.age_ms", sample.AgeMs, "ms");
         Enqueue(rows.ToArray());
 
         void Add(string code, int? value, string unit)

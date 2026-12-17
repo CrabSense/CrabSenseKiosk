@@ -54,25 +54,37 @@ public sealed class Hdf5ArchiveJournalTests
             await recorder.StartAsync(timeout.Token);
             try
             {
-                recorder.ObserveRail("Rail-Profile", new BoardRail("moving", true, 125.5m, 20, null, null, null, true), observedAt);
+                recorder.ObserveRail("Rail-Profile", new BoardRail("moving", true, 125.5m, 20,
+                    "cmd-1", "rejected", "Lỗi hành trình", true), observedAt);
                 recorder.ObserveRail("Unhomed-Rail", new BoardRail("idle", false, 999, 999, null, null, null, true), observedAt);
                 recorder.RecordWaterBenchDiagnostic(new(1, kioskId, "bench", 1, 1, 250, observedAt,
                     1450, null, null, null, false));
-                while ((await reopened.GetStatusAsync(kioskId, timeout.Token)).QueuedSamples < 17)
+                while ((await reopened.GetStatusAsync(kioskId, timeout.Token)).QueuedSamples < 21)
                     await Task.Delay(10, timeout.Token);
             }
             finally { await recorder.StopAsync(default); }
 
             var job = Assert.IsType<Hdf5ArchiveJournal.Job>(await reopened.PrepareAsync(policy, now, default));
             var samples = await reopened.SamplesAsync(job.Id, default);
-            Assert.Equal(17, samples.Count);
+            Assert.Equal(21, samples.Count);
             Assert.Equal(1, Assert.Single(samples.Where(x => x.SensorCode == "m1")).Value);
             Assert.Equal(125.5, Assert.Single(samples.Where(x => x.SensorCode == "rail.position.x")).Value);
             Assert.DoesNotContain(samples, x => x.DeviceCode == "Unhomed-Rail" && x.SensorCode.StartsWith("rail.position."));
-            var diagnostic = Assert.Single(samples.Where(x => x.Source == "waterbench-diagnostic"));
+            Assert.Equal("Lỗi hành trình", Assert.Single(samples.Where(x => x.DeviceCode == "Rail-Profile" &&
+                x.SensorCode == "rail.board_fault")).Detail);
+            Assert.Equal("cmd-1", Assert.Single(samples.Where(x => x.SensorCode == "rail.command.id")).Detail);
+            Assert.Equal("rejected", Assert.Single(samples.Where(x => x.SensorCode == "rail.command.result")).Detail);
+            var diagnostic = Assert.Single(samples.Where(x => x.SensorCode == "diagnostic.ph_pin_mv"));
             Assert.Equal("mV", diagnostic.Unit);
             Assert.Equal(time - 250, diagnostic.TimeMs);
+            Assert.Equal(0, Assert.Single(samples.Where(x => x.SensorCode == "diagnostic.calibrated")).Value);
+            Assert.Equal(250, Assert.Single(samples.Where(x => x.SensorCode == "diagnostic.age_ms")).Value);
             Assert.Equal("switch", Assert.Single(samples.Where(x => x.Source == "relay")).EventId);
+            var archive = Path.Combine(root.FullName, "controller.h5");
+            Hdf5ArchiveWorker.Write(archive, samples);
+            using var file = H5File.OpenRead(archive);
+            Assert.Equal(2, file.Dataset("schema_version").Read<int>());
+            Assert.Equal((ulong)samples.Count, file.Group("measurements").Dataset("detail").Space.Dimensions[0]);
         }
         finally
         {
