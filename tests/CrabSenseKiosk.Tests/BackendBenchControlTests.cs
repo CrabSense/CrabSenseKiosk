@@ -36,6 +36,63 @@ public sealed class BackendBenchControlTests:IDisposable
             new BackendBenchTarget("NH3",Guid.Parse("00000000-0000-0000-0000-000000000003"))},
         "RAS_RETURN","UTC+07:00","kiosk_supervised",false);
     private JsonElement Snapshot()=>JsonSerializer.SerializeToElement(session.Snapshot(),BenchMediaManifest.Json);
+    [Fact]
+    public void TwinIsPairedReadOnlyAndCannotRefreshTheControlSnapshot()
+    {
+        var before=Snapshot();
+        var written=writes.Count;
+        session.Feed(true,"TWIN 1 0 1 2");
+        Assert.Null(session.ReadTwin(1));
+        session.Feed(false,"TWIN 1 4 1 0");
+        var payload=JsonSerializer.SerializeToElement(session.ReadTwin(1),BenchMediaManifest.Json);
+        Assert.Equal(options.BackendStationId,payload.GetProperty("stationId").GetGuid());
+        Assert.Equal(Boot,payload.GetProperty("bootId").GetString());
+        Assert.Equal(before.GetProperty("connection").GetGuid(),payload.GetProperty("connectionId").GetGuid());
+        Assert.Equal(4,payload.GetProperty("reading").GetProperty("dosing").GetInt32());
+        Assert.Equal(2,payload.GetProperty("reading").GetProperty("vial").GetInt32());
+        session.Feed(false,"TWIN 1 0 1 0");
+        session.Feed(true,"TWIN invalid");
+        Assert.Null(session.ReadTwin(1));
+        Assert.Equal(before.GetProperty("telemetryReceivedAt").GetString(),Snapshot().GetProperty("telemetryReceivedAt").GetString());
+        Assert.False(Snapshot().GetProperty("recoveryRequired").GetBoolean());
+        Assert.Equal(written,writes.Count);
+        session.Disconnected();
+        Assert.Null(session.ReadTwin(1));
+    }
+    [Fact]
+    public async Task LocalTwinOnlyEmitsIdentifiedSignalsAndCannotReceiveCommands()
+    {
+        Assert.Null(session.ReadLocalTwin());
+        options.EnableLocalTwin = true;
+        options.EnableBackendControl = false;
+        var sent = writes.Count;
+        Assert.Equal("signals", session.ReadLocalTwin()!.State);
+        session.Feed(true,"TWIN 1 0 1 1");
+        Assert.Null(session.ReadLocalTwin()!.Reading);
+        session.Feed(false,"TWIN 1 2 1 0");
+        var worker = new LocalBenchTwinWorker(session,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<LocalBenchTwinWorker>.Instance);
+        var name = Guid.NewGuid().ToString("N");
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var serving = worker.ServeAsync(name, cancel.Token);
+        await using var pipe = new System.IO.Pipes.NamedPipeClientStream(".", name,
+            System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+        await pipe.ConnectAsync(cancel.Token);
+        using var reader = new StreamReader(pipe);
+        using var packet = JsonDocument.Parse((await reader.ReadLineAsync(cancel.Token))!);
+        var sample = packet.RootElement;
+        Assert.Equal("live", sample.GetProperty("state").GetString());
+        Assert.False(sample.GetProperty("physicalFlowMeasured").GetBoolean());
+        Assert.Equal(2, sample.GetProperty("reading").GetProperty("dosing").GetInt32());
+        await pipe.WriteAsync("untrusted text\n"u8.ToArray(), cancel.Token);
+        session.Disconnected();
+        Assert.Equal("boards", session.ReadLocalTwin()!.State);
+        Assert.Null(session.ReadLocalTwin()!.Reading);
+        await cancel.CancelAsync();
+        try { await serving; } catch (OperationCanceledException) { }
+        Assert.Equal(sent, writes.Count);
+    }
+
     private void Identify()
     {
         foreach(bool master in new[]{true,false})
