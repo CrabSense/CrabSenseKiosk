@@ -68,7 +68,8 @@ public sealed record RailImage(
     Guid BoxId,
     Guid RunId,
     decimal? X,
-    decimal? Z);
+    decimal? Z,
+    DateTime? CapturedAtUtc = null);
 
 /// <summary>Máy chủ nhận, từ chối hẳn (không gửi lại) hay đang không liên lạc được.</summary>
 public enum RailSend

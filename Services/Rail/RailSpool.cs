@@ -29,9 +29,11 @@ public sealed class RailSpool
     {
         lock (_gate)
         {
-            // Ghi ảnh trước, thông tin sau: có tệp thông tin nghĩa là ảnh đã ghi đủ.
+            // Persist the manifest before the image so recovery can identify a completed JPEG.
+            var manifest = InfoPath(image.RunId);
+            Write(manifest + ".pending", JsonSerializer.SerializeToUtf8Bytes(image, Json));
             Write(ImagePath(image.RunId), jpeg);
-            Write(InfoPath(image.RunId), JsonSerializer.SerializeToUtf8Bytes(image, Json));
+            File.Move(manifest + ".pending", manifest, overwrite: true);
             var waiting = Directory.GetFiles(_folder, "img-*.json").Length;
             if (waiting > ManyImages)
                 _logger?.LogWarning(
@@ -189,23 +191,30 @@ public sealed class RailSpool
                 _logger?.LogWarning("Khung ray: không nhận lại được {Path}: {Message}", temp, ex.Message);
             }
         }
+        foreach (var manifest in Directory.GetFiles(_folder, "img-*.json.pending"))
+        {
+            var info = manifest[..^8];
+            if (File.Exists(Path.ChangeExtension(info, ".jpg")))
+                File.Move(manifest, info, overwrite: true);
+        }
     }
 
     // Mỗi lần kiosk chạy lên, ảnh từng bị từ chối được gửi thử lại một lần (ví dụ sau khi sửa máy chủ).
-    private void RetryRejected()
+    public void RetryRejected()
     {
-        var folder = Path.Combine(_folder, RejectedFolder);
-        if (!Directory.Exists(folder))
-            return;
-        foreach (var info in Directory.GetFiles(folder, "img-*.json"))
+        lock (_gate)
         {
-            var picture = Path.ChangeExtension(info, ".jpg");
-            var target = Path.Combine(_folder, Path.GetFileName(info));
-            var targetPicture = Path.ChangeExtension(target, ".jpg");
-            if (!File.Exists(picture) || File.Exists(target) || File.Exists(targetPicture))
-                continue;
-            File.Move(picture, targetPicture);
-            File.Move(info, target);
+            var folder = Path.Combine(_folder, RejectedFolder);
+            if (!Directory.Exists(folder)) return;
+            foreach (var info in Directory.GetFiles(folder, "img-*.json"))
+            {
+                var picture = Path.ChangeExtension(info, ".jpg");
+                var target = Path.Combine(_folder, Path.GetFileName(info));
+                var targetPicture = Path.ChangeExtension(target, ".jpg");
+                if (!File.Exists(picture) || File.Exists(target) || File.Exists(targetPicture)) continue;
+                File.Move(picture, targetPicture);
+                File.Move(info, target);
+            }
         }
     }
 

@@ -22,6 +22,7 @@ public sealed class RailRunner
     private readonly Func<TimeSpan, CancellationToken, Task> _wait;
     private readonly Hdf5ControllerArchive? _archive;
     private readonly ConcurrentDictionary<string, DateTime> _resendAfter = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTime> _rejectedRetryAfter = new(StringComparer.OrdinalIgnoreCase);
     // 2026-11-30 17:06 (+07): mất mạng hoặc lỗi chuyển động thì bắt đặt lại gốc, vì cụm camera có thể đã bị
     // di chuyển bằng tay mà mạch không biết.
     private readonly ConcurrentDictionary<string, Outage> _outages = new(StringComparer.OrdinalIgnoreCase);
@@ -66,7 +67,7 @@ public sealed class RailRunner
         public string Url { get; } = url;
         public RailJob Job { get; } = job;
         public DateTime? ServerLostSince { get; set; }
-        public bool Capture => Job.Kind is "immediate" or "scheduled";
+        public bool Capture => Job.Kind is "immediate" or "scheduled" or "makeup";
     }
 
     private sealed class Outage(DateTime since)
@@ -192,6 +193,7 @@ public sealed class RailRunner
                 break;
             case "immediate":
             case "scheduled":
+            case "makeup":
                 await CaptureAsync(run, ct);
                 break;
             default:
@@ -418,6 +420,7 @@ public sealed class RailRunner
         }
 
         byte[]? jpeg;
+        DateTime capturedAt;
         try
         {
             if (job.UseIrLamp)
@@ -425,7 +428,21 @@ public sealed class RailRunner
                 await _board.SendAsync(run.Url, new BoardCommand("lamp", On: 1), ct);
                 await _wait(LampWarmUp, ct);
             }
+            bool IsAtStop(BoardRail? s) => s is { Homed: true, Moving: false, Manual: false, Result: "done" }
+                && s.LastId == at.LastId && s.X == at.X && s.Z == at.Z
+                && Math.Abs(s.X - x) <= 0.1m && Math.Abs(s.Z - z) <= 0.1m;
+            if (!IsAtStop(await _board.StatusAsync(run.Url, ct)))
+            {
+                await FinishAsync(run, "fail", at, "Mạch đã rời điểm chụp.", ct);
+                return;
+            }
+            capturedAt = _now();
             jpeg = await _board.CaptureAsync(run.Url, ct);
+            if (!IsAtStop(await _board.StatusAsync(run.Url, ct)))
+            {
+                await FinishAsync(run, "fail", at, "Vị trí mạch thay đổi trong khi chụp.", ct);
+                return;
+            }
         }
         finally
         {
@@ -438,7 +455,7 @@ public sealed class RailRunner
             return;
         }
 
-        var image = new RailImage(run.Device, box, runId, at.X, at.Z);
+        var image = new RailImage(run.Device, box, runId, at.X, at.Z, capturedAt);
         // 2026-11-29 23:00 (+07): chỉ gửi sau khi ảnh đã nằm trên đĩa. Không ghi được thì báo lượt lỗi.
         try
         {
@@ -636,6 +653,11 @@ public sealed class RailRunner
     {
         if (Paused(deviceCode))
             return;
+        if (!_rejectedRetryAfter.TryGetValue(deviceCode, out var retryAt) || _now() >= retryAt)
+        {
+            _spool.RetryRejected();
+            _rejectedRetryAfter[deviceCode] = _now().AddMinutes(5);
+        }
         foreach (var image in _spool.Pending(deviceCode))
         {
             // Ảnh của lượt đang mở được gửi trong phần xử lý lượt đó.

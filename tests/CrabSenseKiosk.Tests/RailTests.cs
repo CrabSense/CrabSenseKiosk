@@ -65,6 +65,18 @@ public sealed class RailTests : IDisposable
         Assert.Empty(_spool.Pending(Device));
     }
 
+    [Fact]
+    public async Task Makeup_job_uses_the_same_capture_and_durable_upload_path()
+    {
+        var job = _server.Job = Job("makeup");
+
+        await Once();
+
+        Assert.Equal(new[] { "stopped", "upload" }, _server.Events);
+        Assert.Equal(job.BoxId, Assert.Single(_server.Uploads).BoxId);
+        Assert.Empty(_spool.Pending(Device));
+    }
+
     // 2026-11-29 20:57 (+07): hai lần chạy tay phải ra hai mã lệnh khác nhau.
     [Fact]
     public void Manual_jobs_issued_apart_get_different_command_ids()
@@ -698,6 +710,18 @@ public sealed class RailTests : IDisposable
         Assert.Equal(good, Assert.Single(restarted.Pending(Device)));
         Assert.Equal(Board.Jpeg, restarted.Picture(good.RunId));
         Assert.Null(restarted.Picture(broken.RunId));
+    }
+
+    [Fact]
+    public void Restart_recovers_capture_time_and_box_before_manifest_rename()
+    {
+        var image = new RailImage(Device, Guid.NewGuid(), Guid.NewGuid(), 1m, 2m, DateTime.UtcNow);
+        _spool.Save(image, Board.Jpeg);
+        var path = Path.Combine(_folder, $"img-{image.RunId:N}.json");
+        File.Move(path, path + ".pending");
+        var restarted = new RailSpool(_folder);
+        Assert.Equal(image, Assert.Single(restarted.Pending(Device)));
+        Assert.Equal(Board.Jpeg, restarted.Picture(image.RunId));
     }
 
     [Fact]

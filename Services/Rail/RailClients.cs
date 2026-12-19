@@ -75,6 +75,8 @@ public sealed class RailBackendClient : IRailBackend
                     { new StringContent(image.BoxId.ToString()), "boxId" },
                     { new StringContent(image.RunId.ToString()), "runId" }
                 };
+                if (image.CapturedAtUtc is DateTime captured)
+                    form.Add(new StringContent(captured.ToUniversalTime().ToString("O")), "capturedAtUtc");
                 if (image.X is decimal x)
                     form.Add(new StringContent(x.ToString(CultureInfo.InvariantCulture)), "x");
                 if (image.Z is decimal z)
