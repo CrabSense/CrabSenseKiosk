@@ -79,6 +79,7 @@ public sealed partial class WaterBenchSession
             _cleanJournal=null;
             ClearOperatorState();
             _sensorDiagnostic.Reset();
+            Twin.Reset();
             _wifiSlaveWrite=wifiSlaveWrite;
             _wifiMasterPongAtMs=_wifiSlavePongAtMs=0;
             _connection=Guid.NewGuid(); _write=write; _timeline=null;_nh3SampleEvent=_nh3ImageEvent=null;
@@ -95,6 +96,7 @@ public sealed partial class WaterBenchSession
     {
         lock(_gate)
         {
+            Twin.Reset();
             if (_activeBatch is not null || (_write is not null && (!commissioningPeerLoss || _options.EnableSupervisedControl || _wifiSlaveWrite is null))) { _fault=true; _error="connection_lost_inspect_before_restart"; }
             else if(commissioningPeerLoss && _wifiSlaveWrite is not null && !_options.EnableSupervisedControl && !_historicalRecoveryFailed &&
                 (!_fault || _error is "gateway_handshake_timeout" or "gateway_handshake_transport" or "gateway_boot_sequence_or_clock_changed" or "connection_lost_inspect_before_restart"))
@@ -208,6 +210,7 @@ public sealed partial class WaterBenchSession
     }
     private void Fault(string error)
     {
+        Twin.Reset();
         _operatorPrompt=null;
         if(error is "gateway_sequence_conflict" or "unmatched_gateway_ack" or "gateway_boot_sequence_or_clock_changed")
             _gatewaySequenceUncertain=true;
@@ -315,6 +318,14 @@ public sealed partial class WaterBenchSession
     {
         lock(_gate)
         {
+            // Observation only. A bad/missing twin frame cannot enter the
+            // command, evidence, sensor freshness or recovery paths.
+            if(line.StartsWith("TWIN ",StringComparison.Ordinal))
+            {
+                if((_options.EnableBackendControl || _options.EnableLocalTwin) && Identified && !_fault && _boot is not null)
+                    Twin.Observe(master,line,DateTimeOffset.UtcNow);
+                return;
+            }
             if(_options.SensorDiagnosticsOnly)
             {
                 if(master&&_options.DiagnosticConfigurationValid&&line.StartsWith("SENSOR DIAG ",StringComparison.Ordinal))

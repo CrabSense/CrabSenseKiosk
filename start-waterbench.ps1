@@ -1,5 +1,5 @@
 # Run only with loads isolated. Saves non-secret startup paths, not credentials.
-param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId,[switch]$Production,[guid]$BackendStationId,[switch]$EnableWebControl,[switch]$RequireScheduleApproval)
+param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId,[switch]$Production,[guid]$BackendStationId,[switch]$EnableWebControl,[switch]$RequireScheduleApproval,[switch]$LocalTwin)
 $ErrorActionPreference='Stop'
 if($EnableWebControl -and (!$Production -or $BackendStationId -eq [guid]::Empty)){throw 'EnableWebControl requires Production and an explicit BackendStationId.'}
 if($RequireScheduleApproval -and !$Production){throw 'RequireScheduleApproval requires Production.'}
@@ -27,6 +27,7 @@ $san=($cert.Extensions | Where-Object {$_.Oid.Value -eq '2.5.29.17'} | ForEach-O
 if($san -notmatch ('(?<![0-9.])'+[regex]::Escape($KioskAddress)+'(?![0-9.])')){throw 'Certificate SAN does not contain the kiosk address.'}
 @{settingsPath=$SettingsPath;certificatePath=$CertificatePath;kioskAddress=$KioskAddress;masterHardwareId=$MasterHardwareId;slaveHardwareId=$SlaveHardwareId} | ConvertTo-Json | Set-Content $profilePath
 $env:WaterBench__Enabled='true'
+$env:WaterBench__EnableLocalTwin=$LocalTwin.IsPresent.ToString()
 $env:WaterBench__WifiListenAddress=$KioskAddress
 $env:WaterBench__WifiPort='8096'
 $env:WaterBench__MasterHardwareId=$MasterHardwareId

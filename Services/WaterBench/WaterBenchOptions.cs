@@ -15,6 +15,7 @@ public sealed class WaterBenchOptions
         !EnableNh3EvidenceSync && WireProtocol.HardwareId(DiagnosticPeer);
     public bool EnableSupervisedControl { get; set; }
     public bool EnableBackendControl { get; set; }
+    public bool EnableLocalTwin { get; set; }
     public bool AutoDispatchSchedule { get; set; }
     public bool UseBackendSchedule { get; set; }
     public bool EnableBatchSync { get; set; }

@@ -135,6 +135,8 @@ try
     if (builder.Configuration.GetValue<bool>("WaterBench:Enabled"))
     {
         builder.Services.AddHostedService<WaterBenchWorker>();
+        if (OperatingSystem.IsWindows() && builder.Configuration.GetValue<bool>("WaterBench:EnableLocalTwin"))
+            builder.Services.AddHostedService<LocalBenchTwinWorker>();
         if(builder.Configuration.GetValue<bool>("WaterBench:EnableSensorDiagnosticSync"))
         {
             builder.Services.AddHttpClient("water-bench-sensor-sync",c=>{c.Timeout=TimeSpan.FromSeconds(2);c.MaxResponseContentBufferSize=4096;})
@@ -148,6 +150,7 @@ try
             {c.Timeout=TimeSpan.FromSeconds(8);c.MaxResponseContentBufferSize=65536;})
                 .ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false});
             builder.Services.AddHostedService<BackendBenchControlWorker>();
+            builder.Services.AddHostedService<BackendBenchTwinWorker>();
         }
         if(builder.Configuration.GetValue<bool>("WaterBench:EnableBatchSync"))
         {
