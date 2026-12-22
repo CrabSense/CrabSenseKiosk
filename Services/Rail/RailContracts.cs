@@ -61,7 +61,11 @@ public sealed record RailReport(
     Guid? RunId = null,
     decimal? X = null,
     decimal? Z = null,
-    string? Reason = null);
+    string? Reason = null,
+    bool? LimitsEnabled = null,
+    int? LimitOpen = null,
+    decimal? MeasuredMaxX = null,
+    decimal? MeasuredMaxZ = null);
 
 public sealed record RailImage(
     string DeviceCode,
@@ -96,7 +100,12 @@ public sealed record BoardRail(
     // 2026-11-30 22:54 (+07): mạch đang chỉnh tay (động cơ nhả lực). Mạch bản cũ không gửi thì là false.
     bool Manual = false,
     // 2026-12-01 21:56 (+07): bốn góc controller đang giữ. Controller bản cũ không gửi thì là null.
-    string? Corners = null)
+    string? Corners = null,
+    bool? LimitsEnabled = null,
+    int? LimitOpen = null,
+    int? CalibrationPhase = null,
+    decimal? MaxX = null,
+    decimal? MaxZ = null)
 {
     public bool Moving => string.Equals(State, "moving", StringComparison.OrdinalIgnoreCase);
 }

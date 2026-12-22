@@ -8,7 +8,10 @@ namespace CrabSenseKiosk.Services.Rail;
 
 public sealed class RailRunner
 {
-    private static readonly TimeSpan ServerCheck = TimeSpan.FromSeconds(2);
+    // While the rail is moving, a cancellation must not wait for the normal job polling cycle.
+    private static readonly TimeSpan ServerCheck = TimeSpan.FromMilliseconds(400);
+    private static readonly TimeSpan StopCheckTimeout = TimeSpan.FromMilliseconds(1500);
+    private static readonly TimeSpan MovingStatusTimeout = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan SendAgain = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan ResendPause = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan LampWarmUp = TimeSpan.FromMilliseconds(300);
@@ -29,6 +32,8 @@ public sealed class RailRunner
     private readonly ConcurrentDictionary<string, bool> _mustForget = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, bool> _toldUnhomed = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, bool> _toldManual = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (bool Enabled, int Open)> _toldLimits = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _toldLimitFault = new(StringComparer.OrdinalIgnoreCase);
 
     public RailRunner(
         IRailBackend backend,
@@ -110,6 +115,28 @@ public sealed class RailRunner
             NoteReported(deviceCode, kept.Event, sent);
             _spool.ForgetReport(deviceCode);
             _resendAfter.TryRemove(deviceCode, out _);
+        }
+
+        if (state.LimitsEnabled is bool limitsEnabled && state.LimitOpen is int open
+            && (!_toldLimits.TryGetValue(deviceCode, out var previous)
+                || previous != (limitsEnabled, open)))
+        {
+            var sent = await _backend.ReportAsync(new RailReport(deviceCode, "limits",
+                LimitsEnabled: limitsEnabled, LimitOpen: open), ct);
+            if (sent == RailSend.Unreachable) { Broken(deviceCode); return; }
+            if (sent == RailSend.Accepted) _toldLimits[deviceCode] = (limitsEnabled, open);
+        }
+        if (state.Error is { } limitError && limitError.StartsWith("limit_", StringComparison.Ordinal)
+            && (!_toldLimitFault.TryGetValue(deviceCode, out var toldError) || toldError != limitError))
+        {
+            var sent = await _backend.ReportAsync(new RailReport(deviceCode, "fault",
+                Reason: Explain(limitError), LimitsEnabled: state.LimitsEnabled, LimitOpen: state.LimitOpen), ct);
+            if (sent == RailSend.Unreachable) { Broken(deviceCode); return; }
+            if (sent == RailSend.Accepted) _toldLimitFault[deviceCode] = limitError;
+        }
+        else if (state.Error is null or "")
+        {
+            _toldLimitFault.TryRemove(deviceCode, out _);
         }
 
         // 2026-11-30 22:54 (+07): mạch vào hoặc rời chế độ chỉnh tay (lệnh web, lệnh qua cáp, khởi động lại) thì báo máy chủ.
@@ -526,8 +553,56 @@ public sealed class RailRunner
         while (true)
         {
             await _wait(TimeSpan.FromMilliseconds(Math.Max(50, _options.BoardPollMilliseconds)), ct);
-            var state = await ObserveStatusAsync(run.Device, run.Url, ct);
             var now = _now();
+            // Check cancellation before reading board status: a slow status response must not
+            // delay sending stop when the server has already cancelled this movement.
+            if (now - asked >= ServerCheck)
+            {
+                asked = now;
+                RailJobAnswer answer;
+                using (var stopCheck = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    stopCheck.CancelAfter(StopCheckTimeout);
+                    try
+                    {
+                        answer = await _backend.GetJobAsync(run.Device, stopCheck.Token);
+                    }
+                    catch (OperationCanceledException) when (stopCheck.IsCancellationRequested && !ct.IsCancellationRequested)
+                    {
+                        answer = new RailJobAnswer(false, null);
+                    }
+                }
+                if (answer.Reached)
+                {
+                    run.ServerLostSince = null;
+                    if (!SameJob(run.Job, answer.Job))
+                    {
+                        _logger.LogInformation("Khung ray {Device}: máy chủ đã hủy hoặc đổi việc, dừng khung.", run.Device);
+                        await StopAsync(run.Url, ct);
+                        await TellPositionAsync(run, ct);
+                        return new Motion(null, true, null, false);
+                    }
+                }
+                else
+                {
+                    // BR-86: mất BE thì hoàn tất hộp hiện tại; không tự coi lỗi mạng là lệnh dừng.
+                    run.ServerLostSince ??= now;
+                }
+            }
+            BoardRail? state;
+            using (var statusCheck = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                statusCheck.CancelAfter(MovingStatusTimeout);
+                try
+                {
+                    state = await ObserveStatusAsync(run.Device, run.Url, statusCheck.Token);
+                }
+                catch (OperationCanceledException) when (statusCheck.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    state = null;
+                }
+            }
+            now = _now();
             if (state is not null)
             {
                 heard = now;
@@ -553,24 +628,6 @@ public sealed class RailRunner
                 await StopAsync(run.Url, ct);
                 return Failed("Di chuyển quá thời gian cho phép.", true);
             }
-            if (now - asked < ServerCheck)
-                continue;
-            asked = now;
-            var answer = await _backend.GetJobAsync(run.Device, ct);
-            if (!answer.Reached)
-            {
-                // BR-86: làm xong hộp hiện tại rồi mới dừng.
-                run.ServerLostSince ??= now;
-                continue;
-            }
-            run.ServerLostSince = null;
-            if (!SameJob(run.Job, answer.Job))
-            {
-                _logger.LogInformation("Khung ray {Device}: máy chủ đã hủy hoặc đổi việc, dừng khung.", run.Device);
-                await StopAsync(run.Url, ct);
-                await TellPositionAsync(run, ct);
-                return new Motion(null, true, null, false);
-            }
         }
     }
 
@@ -578,6 +635,7 @@ public sealed class RailRunner
     // (100 % là khoảng 200 mm/s trục ngang, 40 mm/s trục đứng; nhân đôi để dư).
     private TimeSpan MoveLimit(RailJob job)
     {
+        if (job.Kind == "home") return TimeSpan.FromMinutes(12);
         var percent = Math.Clamp(job.SpeedPercent, 1, 100);
         var slow = 2 * Math.Max((double)job.MaxX / (2.0 * percent), (double)job.MaxZ / (0.4 * percent));
         var normal = (double)_options.MoveTimeoutSeconds;
@@ -619,7 +677,10 @@ public sealed class RailRunner
         if (evt == "fault")
             MustForget(run.Device);
         var report = new RailReport(
-            run.Device, evt, run.Job.BoxId, run.Job.RunId, at?.X, at?.Z, reason);
+            run.Device, evt, run.Job.BoxId, run.Job.RunId, at?.X, at?.Z, reason,
+            at?.LimitsEnabled, at?.LimitOpen,
+            evt == "homed" && at?.LimitsEnabled == true ? at.MaxX : null,
+            evt == "homed" && at?.LimitsEnabled == true ? at.MaxZ : null);
         RailSend sent;
         while ((sent = await _backend.ReportAsync(report, ct)) == RailSend.Unreachable)
         {
@@ -634,6 +695,9 @@ public sealed class RailRunner
             await _wait(SendAgain, ct);
         }
         NoteReported(run.Device, evt, sent);
+        if (evt == "fault" && sent == RailSend.Accepted
+            && at?.Error is { } limitError && limitError.StartsWith("limit_", StringComparison.Ordinal))
+            _toldLimitFault[run.Device] = limitError;
     }
 
     private bool ServerGone(Run run)
@@ -720,6 +784,15 @@ public sealed class RailRunner
         // 2026-11-30 17:06 (+07): nhắc nút trên web.
         "no_origin" => "Mạch chưa đặt gốc. Đưa cụm camera về vạch gốc rồi bấm \"Đặt gốc tại đây\" (hoặc gõ setzero).",
         "limit" => "Điểm đến nằm ngoài giới hạn mà mạch cho phép.",
+        "limit_switch" => "Công tắc hành trình đang mở hoặc chưa xóa lỗi. Kiểm tra bốn công tắc NC trên mạch.",
+        "use_home" => "Bốn công tắc đã bật. Dùng Tự tìm gốc và đo khung thay cho Đặt gốc thủ công.",
+        "home_timeout" => "Tự tìm gốc không chạm công tắc trong hành trình đã cấu hình. Kiểm tra hướng chạy, dây và hành trình tối đa.",
+        "switch_open" => "Công tắc vẫn mở sau khi ray rút khỏi biên. Kiểm tra công tắc hoặc dây NC.",
+        "size_invalid" => "Hành trình đo từ hai công tắc quá ngắn. Kiểm tra vị trí công tắc và hướng động cơ.",
+        "limit_left" => "Công tắc biên trái tác động hoặc đứt dây. ESP đã dừng xung tại chỗ; kiểm tra công tắc và đưa ray ra khỏi biên trước khi xóa lỗi.",
+        "limit_right" => "Công tắc biên phải tác động hoặc đứt dây. ESP đã dừng xung tại chỗ; kiểm tra công tắc và đưa ray ra khỏi biên trước khi xóa lỗi.",
+        "limit_bottom" => "Công tắc biên dưới tác động hoặc đứt dây. ESP đã dừng xung tại chỗ; kiểm tra công tắc và đưa ray ra khỏi biên trước khi xóa lỗi.",
+        "limit_top" => "Công tắc biên trên tác động hoặc đứt dây. ESP đã dừng xung tại chỗ; kiểm tra công tắc và đưa ray ra khỏi biên trước khi xóa lỗi.",
         "busy" => "Mạch đang chạy lệnh khác.",
         "bad_request" => "Mạch không hiểu lệnh.",
         "manual" => "Mạch đang chỉnh tay. Bấm \"Khóa động cơ\" hoặc \"Đặt gốc tại đây\".",

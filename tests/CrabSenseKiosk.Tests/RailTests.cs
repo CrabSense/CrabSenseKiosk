@@ -257,6 +257,20 @@ public sealed class RailTests : IDisposable
         Assert.Equal(new[] { "unhomed", "unhomed" }, _server.Events);
     }
 
+    [Fact]
+    public async Task Limit_trip_reaches_backend_once_with_the_open_switch()
+    {
+        _board.State = new BoardRail("idle", false, 0, 0, null, "error", "limit_right", true,
+            LimitsEnabled: true, LimitOpen: 2);
+
+        await Once();
+        await Once();
+
+        Assert.Single(_server.Reports, report => report.Event == "limits" && report.LimitOpen == 2);
+        Assert.Single(_server.Reports, report => report.Event == "fault"
+            && report.LimitOpen == 2 && report.Reason!.Contains("biên phải"));
+    }
+
     // 2026-11-30 22:56 (+07): chế độ chỉnh tay (nhả, khóa động cơ) và tốc độ theo phần trăm.
     [Fact]
     public async Task Release_job_releases_the_motors_and_reports_released_once()
@@ -447,6 +461,12 @@ public sealed class RailTests : IDisposable
     {
         _server.Job = Job();
         _board.MovingFor = 100;
+        DateTime? stoppedAt = null;
+        _board.OnCommand = command =>
+        {
+            if (command == "stop") stoppedAt = _now;
+        };
+        var startedAt = _now;
         _server.OnAsk = count =>
         {
             if (count > 1)
@@ -456,6 +476,8 @@ public sealed class RailTests : IDisposable
         await Once();
 
         Assert.Contains("stop", _board.Log);
+        Assert.True(stoppedAt - startedAt < TimeSpan.FromSeconds(1),
+            $"Stop took {stoppedAt - startedAt}; the moving rail must check cancellation promptly.");
         Assert.Equal("position", Assert.Single(_server.Reports).Event);
         Assert.Empty(_server.Uploads);
     }
@@ -991,6 +1013,7 @@ public sealed class RailTests : IDisposable
         public BoardRail State = new("idle", true, 0, 0, null, null, null, true);
         public List<BoardCommand> Commands { get; } = [];
         public List<string> Log { get; } = [];
+        public Action<string>? OnCommand;
         private BoardCommand? _running;
         private int _left;
 
@@ -1011,6 +1034,7 @@ public sealed class RailTests : IDisposable
 
         public Task<BoardReply> SendAsync(string baseUrl, BoardCommand command, CancellationToken ct)
         {
+            OnCommand?.Invoke(command.Command);
             Log.Add(command.Command == "lamp" ? $"lamp{command.On}" : command.Command);
             if (command.Command == "stop")
                 _left = 0;
