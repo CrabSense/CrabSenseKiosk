@@ -825,6 +825,24 @@ public sealed class RailTests : IDisposable
     }
 
     [Fact]
+    public async Task Backend_rail_requests_prefer_the_registered_kiosk_session()
+    {
+        var handler = new Handler(request =>
+        {
+            Assert.Equal("kiosk-secret", request.Headers.GetValues("X-Kiosk-Key").Single());
+            Assert.False(request.Headers.Contains("X-Edge-Key"));
+            return Task.FromResult(Reply("{\"success\":true,\"data\":null}"));
+        });
+        var client = new RailBackendClient(new Factory(handler),
+            Options.Create(new EdgeGatewayOptions
+            {
+                BackendUrl = "https://cloud.example", KioskSecret = "kiosk-secret", ApiKey = "edge"
+            }), NullLogger<RailBackendClient>.Instance);
+
+        Assert.True((await client.GetJobAsync(Device, default)).Reached);
+    }
+
+    [Fact]
     public async Task Backend_job_reads_camel_case_and_report_sends_event_name()
     {
         var runId = Guid.NewGuid();

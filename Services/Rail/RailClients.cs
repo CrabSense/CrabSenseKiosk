@@ -8,7 +8,7 @@ using Microsoft.Extensions.Options;
 
 namespace CrabSenseKiosk.Services.Rail;
 
-// 2026-11-29 20:30 (+07): gọi máy chủ (khóa X-Edge-Key) và gọi mạch khung ray trong mạng trại.
+// Gọi máy chủ bằng phiên Kiosk đã đăng ký và gọi mạch khung ray trong mạng trại.
 
 public sealed class RailBackendClient : IRailBackend
 {
@@ -160,7 +160,9 @@ public sealed class RailBackendClient : IRailBackend
     private HttpRequestMessage Request(HttpMethod method, string url)
     {
         var request = new HttpRequestMessage(method, url);
-        if (!string.IsNullOrWhiteSpace(_options.ApiKey))
+        if (!string.IsNullOrWhiteSpace(_options.KioskSecret))
+            request.Headers.Add("X-Kiosk-Key", _options.KioskSecret);
+        else if (!string.IsNullOrWhiteSpace(_options.ApiKey))
             request.Headers.Add("X-Edge-Key", _options.ApiKey);
         return request;
     }
@@ -169,7 +171,7 @@ public sealed class RailBackendClient : IRailBackend
     {
         if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             _logger.LogError(
-                "Khung ray: máy chủ từ chối khóa khi {What} ({Status}). Kiểm tra EdgeGateway:ApiKey trùng EdgeSync:ApiKey của máy chủ.",
+                "Khung ray: máy chủ từ chối phiên Kiosk hoặc khóa edge khi {What} ({Status}).",
                 what, (int)status);
         else
             _logger.LogWarning(
