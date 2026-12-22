@@ -9,7 +9,7 @@ public sealed class EdgeGatewayOptions
     public string ApiKey { get; set; } = string.Empty;
     public string? KioskSecret { get; set; }
     public bool EnableKioskHeartbeat { get; set; } = true;
-    public int KioskHeartbeatIntervalSeconds { get; set; } = 30;
+    public int KioskHeartbeatIntervalSeconds { get; set; } = 15;
     public string? KioskLanIp { get; set; }
     public List<EdgeV2Device> EdgeV2Devices { get; set; } = new();
     public int PollIntervalSeconds { get; set; } = 2;
