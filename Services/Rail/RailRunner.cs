@@ -198,10 +198,12 @@ public sealed class RailRunner
         _logger.LogInformation(
             "Khung ray {Device}: việc {Kind} {Box} lần {Attempt}",
             deviceCode, job.Kind, job.BoxCode, job.Attempts + 1);
+        var ncOffBlocked = state.LimitsEnabled == false
+            && !(job.Kind is "manual" or "goto" || job.Kind == "home" && state.Homed);
         if (job.Kind is "home" or "manual" or "goto" or "immediate" or "scheduled" or "makeup"
             && (state.LimitsEnabled is null
                 || (state.LimitsEnabled == true && state.LimitOpen != 0)
-                || (state.LimitsEnabled == false && job.Kind != "manual")))
+                || ncOffBlocked))
         {
             await FinishAsync(run, "fail", state,
                 "Không chạy ray: bảo vệ công tắc NC chưa bật hoặc có biên đang hở. Kiểm tra bốn công tắc trên Web.", ct);
@@ -213,7 +215,7 @@ public sealed class RailRunner
                 await HomeAsync(run, ct);
                 break;
             case "manual":
-                await JogAsync(run, ct);
+                await JogAsync(run, state, ct);
                 break;
             case "goto":
                 await GoToAsync(run, ct);
@@ -275,7 +277,7 @@ public sealed class RailRunner
             await FinishAsync(run, motion.Fault ? "fault" : "fail", null, motion.Reason, ct);
     }
 
-    private async Task JogAsync(Run run, CancellationToken ct)
+    private async Task JogAsync(Run run, BoardRail before, CancellationToken ct)
     {
         var job = run.Job;
         if (job.Axis is not ("x" or "z") || job.Distance is not decimal distance)
@@ -291,7 +293,16 @@ public sealed class RailRunner
         if (motion.Cancelled)
             return;
         if (motion.Arrived is { } at)
-            await FinishAsync(run, "moved", at, null, ct);
+        {
+            var actual = Math.Abs(job.Axis == "x" ? at.X - before.X : at.Z - before.Z);
+            var expected = Math.Abs(distance);
+            var tolerance = Math.Max(0.05m, expected * 0.01m);
+            if (Math.Abs(actual - expected) > tolerance)
+                await FinishAsync(run, "fault", at,
+                    $"ESP báo xong nhưng trục {job.Axis.ToUpperInvariant()} chỉ đổi {actual:0.##} mm; lệnh yêu cầu {expected:0.##} mm. Kiểm tra trạng thái driver và cơ khí.", ct);
+            else
+                await FinishAsync(run, "moved", at, null, ct);
+        }
         else
             await FinishAsync(run, motion.Fault ? "fault" : "fail", null, motion.Reason, ct);
     }

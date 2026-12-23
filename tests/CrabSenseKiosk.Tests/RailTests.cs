@@ -73,6 +73,18 @@ public sealed class RailTests : IDisposable
     }
 
     [Fact]
+    public async Task Operator_goto_is_allowed_when_nc_is_off_but_scheduled_motion_is_not()
+    {
+        _board.State = _board.State with { LimitsEnabled = false, Homed = true };
+        _server.Job = Job("goto") with { X = 25m, Z = 10m, BoxId = null };
+
+        await Once();
+
+        Assert.Contains(_board.Commands, command => command.Command == "move");
+        Assert.Contains(_server.Reports, report => report.Event == "moved");
+    }
+
+    [Fact]
     public async Task Limit_switch_command_waits_for_esp_confirmation_and_reports_failure()
     {
         _board.State = _board.State with { LimitsEnabled = false, LimitOpen = 0 };
@@ -211,6 +223,18 @@ public sealed class RailTests : IDisposable
         Assert.Equal(800m, jog.MaxX);
         Assert.Equal(600m, jog.MaxZ);
         Assert.Equal("moved", Assert.Single(_server.Reports).Event);
+    }
+
+    [Fact]
+    public async Task Manual_jog_reports_fault_when_board_says_done_without_position_change()
+    {
+        _server.Job = Job("manual");
+        _board.CompleteWithoutMoving = true;
+
+        await Once();
+
+        var report = Assert.Single(_server.Reports, item => item.Event == "fault");
+        Assert.Contains("ESP báo xong nhưng trục X chỉ đổi 0 mm", report.Reason);
     }
 
     // 2026-12-01 10:37 (+07): đưa camera tới điểm gửi một lệnh "move" cho cả hai trục.
@@ -1054,6 +1078,7 @@ public sealed class RailTests : IDisposable
         public bool Forgets;
         public bool SilentAfterCommand;
         public bool RefuseUnzero;
+        public bool CompleteWithoutMoving;
         public int MovingFor = 2;
         public string? Refuse;
         public byte[]? Picture = Jpeg;
@@ -1063,6 +1088,7 @@ public sealed class RailTests : IDisposable
         public List<string> Log { get; } = [];
         public Action<string>? OnCommand;
         private BoardCommand? _running;
+        private BoardRail? _before;
         private int _left;
 
         public Task<BoardRail?> StatusAsync(string baseUrl, CancellationToken ct)
@@ -1072,9 +1098,15 @@ public sealed class RailTests : IDisposable
             if (_running is { } command)
             {
                 var done = _left-- <= 0;
+                var x = command.Command == "jog" && command.Axis == "x"
+                    ? CompleteWithoutMoving ? _before!.X : _before!.X + (done ? command.Distance ?? 0 : 0)
+                    : done ? command.X ?? _before!.X : _before!.X + 1;
+                var z = command.Command == "jog" && command.Axis == "z"
+                    ? CompleteWithoutMoving ? _before!.Z : _before!.Z + (done ? command.Distance ?? 0 : 0)
+                    : done ? command.Z ?? _before!.Z : _before!.Z + 1;
                 State = new BoardRail(
                     done ? "idle" : "moving", true,
-                    done ? command.X ?? 0 : 1, done ? command.Z ?? 0 : 1,
+                    x, z,
                     Forgets ? null : command.Id, done ? "done" : "", null, true,
                     LimitsEnabled: State.LimitsEnabled, LimitOpen: State.LimitOpen);
             }
@@ -1115,6 +1147,7 @@ public sealed class RailTests : IDisposable
                 State = new BoardRail("idle", true, 0, 0, "setzero", "", null, true);
                 return Task.FromResult(new BoardReply(true, true, null));
             }
+            _before = State;
             _running = command;
             _left = MovingFor;
             return Task.FromResult(new BoardReply(true, true, null));
