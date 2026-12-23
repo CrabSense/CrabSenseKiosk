@@ -49,6 +49,40 @@ public sealed class RailTests : IDisposable
     private Task Once() => _runner.RunOnceAsync(Device, Url, default);
 
     [Fact]
+    public async Task Motion_is_refused_before_board_command_when_nc_protection_is_off_or_open()
+    {
+        _board.State = _board.State with { LimitsEnabled = false, LimitOpen = 0 };
+        _server.Job = Job("manual");
+        await Once();
+        Assert.Empty(_board.Commands);
+        Assert.Contains(_server.Reports, report => report.Event == "fail" && report.Reason!.Contains("bảo vệ công tắc NC"));
+
+        _server.Reports.Clear();
+        _board.State = _board.State with { LimitsEnabled = true, LimitOpen = 2 };
+        _server.Job = Job("scheduled");
+        await Once();
+        Assert.Empty(_board.Commands);
+        Assert.Contains(_server.Reports, report => report.Event == "fail" && report.Reason!.Contains("biên đang hở"));
+    }
+
+    [Fact]
+    public async Task Limit_switch_command_waits_for_esp_confirmation_and_reports_failure()
+    {
+        _board.State = _board.State with { LimitsEnabled = false, LimitOpen = 0 };
+        _server.Job = Job("limits_on");
+        await Once();
+        Assert.Equal(1, Assert.Single(_board.Commands).On);
+        Assert.Contains(_server.Reports, report => report.Event == "limits_applied" && report.LimitsEnabled == true);
+
+        _server.Reports.Clear();
+        _board.Commands.Clear();
+        _board.State = _board.State with { LimitsEnabled = false, LimitOpen = 2 };
+        _board.Refuse = "limit_switch_or_pin_conflict";
+        await Once();
+        Assert.Contains(_server.Reports, report => report.Event == "fail" && report.Reason!.Contains("công tắc đang hở"));
+    }
+
+    [Fact]
     public async Task Capture_moves_reports_stop_then_uploads_picture()
     {
         var job = _server.Job = Job(lamp: true);
@@ -266,7 +300,7 @@ public sealed class RailTests : IDisposable
         await Once();
         await Once();
 
-        Assert.Single(_server.Reports, report => report.Event == "limits" && report.LimitOpen == 2);
+        Assert.Single(_server.LimitReports, report => report.LimitOpen == 2);
         Assert.Single(_server.Reports, report => report.Event == "fault"
             && report.LimitOpen == 2 && report.Reason!.Contains("biên phải"));
     }
@@ -946,6 +980,7 @@ public sealed class RailTests : IDisposable
         public Action<int>? OnAsk;
         public List<string> Events { get; } = [];
         public List<RailReport> Reports { get; } = [];
+        public List<RailReport> LimitReports { get; } = [];
         public List<RailImage> Uploads { get; } = [];
 
         public string? NewCorners;
@@ -982,6 +1017,11 @@ public sealed class RailTests : IDisposable
 
         public Task<RailSend> ReportAsync(RailReport report, CancellationToken ct)
         {
+            if (report.Event == "limits")
+            {
+                LimitReports.Add(report);
+                return Task.FromResult(RailSend.Accepted);
+            }
             if (Blocked())
                 return Task.FromResult(RailSend.Unreachable);
             Events.Add(report.Event);
@@ -1010,7 +1050,8 @@ public sealed class RailTests : IDisposable
         public int MovingFor = 2;
         public string? Refuse;
         public byte[]? Picture = Jpeg;
-        public BoardRail State = new("idle", true, 0, 0, null, null, null, true);
+        public BoardRail State = new("idle", true, 0, 0, null, null, null, true,
+            LimitsEnabled: true, LimitOpen: 0);
         public List<BoardCommand> Commands { get; } = [];
         public List<string> Log { get; } = [];
         public Action<string>? OnCommand;
@@ -1027,7 +1068,8 @@ public sealed class RailTests : IDisposable
                 State = new BoardRail(
                     done ? "idle" : "moving", true,
                     done ? command.X ?? 0 : 1, done ? command.Z ?? 0 : 1,
-                    Forgets ? null : command.Id, done ? "done" : "", null, true);
+                    Forgets ? null : command.Id, done ? "done" : "", null, true,
+                    LimitsEnabled: State.LimitsEnabled, LimitOpen: State.LimitOpen);
             }
             return Task.FromResult<BoardRail?>(State);
         }
@@ -1054,6 +1096,11 @@ public sealed class RailTests : IDisposable
             {
                 var release = command.On == 1;
                 State = State with { Manual = release, Homed = !release && State.Homed };
+                return Task.FromResult(new BoardReply(true, true, null));
+            }
+            if (command.Command == "limits")
+            {
+                State = State with { LimitsEnabled = command.On != 0, Error = null };
                 return Task.FromResult(new BoardReply(true, true, null));
             }
             if (command.Command == "setzero")

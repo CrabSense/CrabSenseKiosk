@@ -198,6 +198,13 @@ public sealed class RailRunner
         _logger.LogInformation(
             "Khung ray {Device}: việc {Kind} {Box} lần {Attempt}",
             deviceCode, job.Kind, job.BoxCode, job.Attempts + 1);
+        if (job.Kind is "home" or "manual" or "goto" or "immediate" or "scheduled" or "makeup"
+            && (state.LimitsEnabled != true || state.LimitOpen != 0))
+        {
+            await FinishAsync(run, "fail", state,
+                "Không chạy ray: bảo vệ công tắc NC chưa bật hoặc có biên đang hở. Kiểm tra bốn công tắc trên Web.", ct);
+            return;
+        }
         switch (job.Kind)
         {
             case "home":
@@ -217,6 +224,11 @@ public sealed class RailRunner
                 break;
             case "hold":
                 await MotorModeAsync(run, false, ct);
+                break;
+            case "limits_on":
+            case "limits_off":
+            case "limits_reset":
+                await LimitSwitchesAsync(run, ct);
                 break;
             case "immediate":
             case "scheduled":
@@ -340,6 +352,29 @@ public sealed class RailRunner
             return;
         }
         await FinishAsync(run, release ? "released" : "locked", null, null, ct);
+    }
+
+    private async Task LimitSwitchesAsync(Run run, CancellationToken ct)
+    {
+        var action = run.Job.Kind;
+        var requested = action == "limits_on" ? 1 : action == "limits_off" ? 0 : 2;
+        var reply = await _board.SendAsync(run.Url, new BoardCommand("limits", On: requested), ct);
+        if (!reply.Success)
+        {
+            var reason = reply.Reached ? Explain(reply.Error) : "Không gửi được lệnh tới mạch.";
+            await FinishAsync(run, "fail", null, reason, ct);
+            return;
+        }
+        var state = await ObserveStatusAsync(run.Device, run.Url, ct);
+        if (state is null || state.LimitsEnabled != (action != "limits_off")
+            || state.LimitOpen is null || (action == "limits_on" && state.LimitOpen != 0)
+            || (action == "limits_reset" && !string.IsNullOrEmpty(state.Error)))
+        {
+            await FinishAsync(run, "fail", state, "ESP chưa xác nhận trạng thái công tắc hành trình.", ct);
+            return;
+        }
+        _toldLimits[run.Device] = (state.LimitsEnabled.Value, state.LimitOpen.Value);
+        await FinishAsync(run, "limits_applied", state, null, ct);
     }
 
     private void NoteMode(string deviceCode, bool manual)
@@ -785,6 +820,8 @@ public sealed class RailRunner
         "no_origin" => "Mạch chưa đặt gốc. Đưa cụm camera về vạch gốc rồi bấm \"Đặt gốc tại đây\" (hoặc gõ setzero).",
         "limit" => "Điểm đến nằm ngoài giới hạn mà mạch cho phép.",
         "limit_switch" => "Công tắc hành trình đang mở hoặc chưa xóa lỗi. Kiểm tra bốn công tắc NC trên mạch.",
+        "limits_disabled" => "Bảo vệ công tắc NC đang tắt. Bật trên Web và kiểm tra cả bốn công tắc trước khi chạy ray.",
+        "limit_switch_or_pin_conflict" => "Không bật được bảo vệ: có công tắc đang hở hoặc GPIO bị dùng cho chức năng khác. Kiểm tra bốn chân NC và trạng thái từng biên.",
         "use_home" => "Bốn công tắc đã bật. Dùng Tự tìm gốc và đo khung thay cho Đặt gốc thủ công.",
         "home_timeout" => "Tự tìm gốc không chạm công tắc trong hành trình đã cấu hình. Kiểm tra hướng chạy, dây và hành trình tối đa.",
         "switch_open" => "Công tắc vẫn mở sau khi ray rút khỏi biên. Kiểm tra công tắc hoặc dây NC.",
