@@ -81,7 +81,7 @@ public sealed class RailRunner
         public bool Handled { get; set; }
     }
 
-    private sealed record Motion(BoardRail? Arrived, bool Cancelled, string? Reason, bool Fault);
+    private sealed record Motion(BoardRail? Arrived, bool Cancelled, string? Reason, bool Fault, BoardRail? FaultState = null);
 
     public async Task RunOnceAsync(string deviceCode, string url, CancellationToken ct)
     {
@@ -126,11 +126,11 @@ public sealed class RailRunner
             if (sent == RailSend.Unreachable) { Broken(deviceCode); return; }
             if (sent == RailSend.Accepted) _toldLimits[deviceCode] = (limitsEnabled, open);
         }
-        if (state.Error is { } limitError && limitError.StartsWith("limit_", StringComparison.Ordinal)
+        if (!state.LimitObserving && state.Error is { } limitError && limitError.StartsWith("limit_", StringComparison.Ordinal)
             && (!_toldLimitFault.TryGetValue(deviceCode, out var toldError) || toldError != limitError))
         {
             var sent = await _backend.ReportAsync(new RailReport(deviceCode, "fault",
-                Reason: Explain(limitError), LimitsEnabled: state.LimitsEnabled, LimitOpen: state.LimitOpen), ct);
+                Reason: ExplainBoardFault(state), LimitsEnabled: state.LimitsEnabled, LimitOpen: state.LimitOpen), ct);
             if (sent == RailSend.Unreachable) { Broken(deviceCode); return; }
             if (sent == RailSend.Accepted) _toldLimitFault[deviceCode] = limitError;
         }
@@ -202,11 +202,16 @@ public sealed class RailRunner
             && !(job.Kind is "manual" or "goto" || job.Kind == "home" && state.Homed);
         if (job.Kind is "home" or "manual" or "goto" or "immediate" or "scheduled" or "makeup"
             && (state.LimitsEnabled is null
-                || (state.LimitsEnabled == true && state.LimitOpen != 0)
+                || (state.LimitsEnabled == true
+                    && state.LimitOpen is null)
                 || ncOffBlocked))
         {
-            await FinishAsync(run, "fail", state,
-                "Không chạy ray: bảo vệ công tắc NC chưa bật hoặc có biên đang hở. Kiểm tra bốn công tắc trên Web.", ct);
+            var reason = state.LimitsEnabled is null || state.LimitOpen is null && !ncOffBlocked
+                ? "Chưa đọc được trạng thái bảo vệ công tắc từ ESP."
+                : ncOffBlocked
+                    ? Explain("limits_disabled")
+                    : DescribeOpenLimits(state.LimitOpen.GetValueOrDefault());
+            await FinishAsync(run, "fail", state, reason, ct);
             return;
         }
         switch (job.Kind)
@@ -274,7 +279,7 @@ public sealed class RailRunner
         if (motion.Arrived is { } at)
             await FinishAsync(run, "homed", at, null, ct);
         else
-            await FinishAsync(run, motion.Fault ? "fault" : "fail", null, motion.Reason, ct);
+            await FinishAsync(run, motion.Fault ? "fault" : "fail", motion.FaultState, motion.Reason, ct);
     }
 
     private async Task JogAsync(Run run, BoardRail before, CancellationToken ct)
@@ -304,7 +309,7 @@ public sealed class RailRunner
                 await FinishAsync(run, "moved", at, null, ct);
         }
         else
-            await FinishAsync(run, motion.Fault ? "fault" : "fail", null, motion.Reason, ct);
+            await FinishAsync(run, motion.Fault ? "fault" : "fail", motion.FaultState, motion.Reason, ct);
     }
 
     // 2026-12-01 10:37 (+07): đưa camera tới một điểm. Mạch cho hai trục chạy cùng lúc theo đường thẳng.
@@ -324,7 +329,7 @@ public sealed class RailRunner
         if (motion.Arrived is { } at)
             await FinishAsync(run, "moved", at, null, ct);
         else
-            await FinishAsync(run, motion.Fault ? "fault" : "fail", null, motion.Reason, ct);
+            await FinishAsync(run, motion.Fault ? "fault" : "fail", motion.FaultState, motion.Reason, ct);
     }
 
     // 2026-11-30 17:06 (+07): quản trị hệ thống xác nhận cụm camera đang nằm đúng vạch gốc. Mạch không chạy.
@@ -475,7 +480,7 @@ public sealed class RailRunner
             return;
         if (motion.Arrived is not { } at)
         {
-            await FinishAsync(run, motion.Fault ? "fault" : "fail", null, motion.Reason, ct);
+            await FinishAsync(run, motion.Fault ? "fault" : "fail", motion.FaultState, motion.Reason, ct);
             return;
         }
 
@@ -656,13 +661,13 @@ public sealed class RailRunner
                 heard = now;
                 if (state.LastId != command.Id)
                     return Failed("Mạch không còn giữ lệnh này (khởi động lại hoặc có lệnh khác).", true);
-                if (!state.Moving)
+                if (!state.Moving && !state.LimitObserving)
                 {
                     return state.Result switch
                     {
                         "done" => new Motion(state, false, null, false),
                         "stopped" => Failed("Chuyển động bị dừng tại mạch.", false),
-                        _ => Failed(Explain(state.Error), true)
+                        _ => new Motion(null, false, ExplainBoardFault(state), true, state)
                     };
                 }
             }
@@ -827,22 +832,41 @@ public sealed class RailRunner
             ? $"k-{issued:x}-{job.Attempts}"
             : $"k-{(job.RunId ?? job.BoxId ?? job.RailId):N}-{job.Attempts}";
 
+    private static string DescribeOpenLimits(int open)
+    {
+        string[] names = ["trái (GPIO33)", "phải (GPIO45)", "dưới (GPIO46)", "trên (GPIO47)"];
+        var sides = string.Join(", ", names.Where((_, index) => (open & (1 << index)) != 0));
+        return sides.Length > 0
+            ? $"Không chạy ray. Công tắc đang báo hở ở biên {sides}."
+            : "Chưa đọc được trạng thái công tắc từ ESP.";
+    }
+
+    private static string ExplainBoardFault(BoardRail state)
+    {
+        var message = Explain(state.Error);
+        if (state.Error is not ("limit_left" or "limit_right" or "limit_bottom" or "limit_top")
+            || state.LimitOpenMs is not int duration || state.LimitOpenCount is not int count || count < 1)
+            return message;
+        var observation = duration >= 500 && count == 1 ? "Hở liên tục" : "Hở thoáng qua / gián đoạn";
+        return $"{message} Trong 500 ms sau khi dừng: {observation}, tổng thời gian hở khoảng {duration} ms, ghi nhận {count} lần.";
+    }
+
     internal static string Explain(string? error) => error switch
     {
         // 2026-11-30 17:06 (+07): nhắc nút trên web.
         "no_origin" => "Mạch chưa đặt gốc. Đưa cụm camera về vạch gốc rồi bấm \"Đặt gốc tại đây\" (hoặc gõ setzero).",
         "limit" => "Điểm đến nằm ngoài giới hạn mà mạch cho phép.",
-        "limit_switch" => "Công tắc hành trình đang mở hoặc chưa xóa lỗi. Kiểm tra bốn công tắc NC trên mạch.",
+        "limit_switch" => "ESP chưa xác nhận cả bốn công tắc đã đóng ổn định. Xem trạng thái từng biên trên Web.",
         "limits_disabled" => "Bảo vệ công tắc NC đang tắt. Bật trên Web và kiểm tra cả bốn công tắc trước khi chạy ray.",
         "limit_switch_or_pin_conflict" => "Không bật được bảo vệ: có công tắc đang hở hoặc GPIO bị dùng cho chức năng khác. Kiểm tra bốn chân NC và trạng thái từng biên.",
         "use_home" => "Bốn công tắc đã bật. Dùng Tự tìm gốc và đo khung thay cho Đặt gốc thủ công.",
         "home_timeout" => "Tự tìm gốc không chạm công tắc trong hành trình đã cấu hình. Kiểm tra hướng chạy, dây và hành trình tối đa.",
         "switch_open" => "Công tắc vẫn mở sau khi ray rút khỏi biên. Kiểm tra công tắc hoặc dây NC.",
         "size_invalid" => "Hành trình đo từ hai công tắc quá ngắn. Kiểm tra vị trí công tắc và hướng động cơ.",
-        "limit_left" => "Công tắc biên trái tác động hoặc đứt dây. ESP đã dừng xung tại chỗ; kiểm tra công tắc và đưa ray ra khỏi biên trước khi xóa lỗi.",
-        "limit_right" => "Công tắc biên phải tác động hoặc đứt dây. ESP đã dừng xung tại chỗ; kiểm tra công tắc và đưa ray ra khỏi biên trước khi xóa lỗi.",
-        "limit_bottom" => "Công tắc biên dưới tác động hoặc đứt dây. ESP đã dừng xung tại chỗ; kiểm tra công tắc và đưa ray ra khỏi biên trước khi xóa lỗi.",
-        "limit_top" => "Công tắc biên trên tác động hoặc đứt dây. ESP đã dừng xung tại chỗ; kiểm tra công tắc và đưa ray ra khỏi biên trước khi xóa lỗi.",
+        "limit_left" => "ESP đã dừng xung khi đọc thấy công tắc biên trái (GPIO33) báo hở. Xem trạng thái hiện tại của biên trái trong mục Bảo vệ công tắc hành trình.",
+        "limit_right" => "ESP đã dừng xung khi đọc thấy công tắc biên phải (GPIO45) báo hở. Xem trạng thái hiện tại của biên phải trong mục Bảo vệ công tắc hành trình.",
+        "limit_bottom" => "ESP đã dừng xung khi đọc thấy công tắc biên dưới (GPIO46) báo hở. Xem trạng thái hiện tại của biên dưới trong mục Bảo vệ công tắc hành trình.",
+        "limit_top" => "ESP đã dừng xung khi đọc thấy công tắc biên trên (GPIO47) báo hở. Xem trạng thái hiện tại của biên trên trong mục Bảo vệ công tắc hành trình.",
         "busy" => "Mạch đang chạy lệnh khác.",
         "bad_request" => "Mạch không hiểu lệnh.",
         "manual" => "Mạch đang chỉnh tay. Bấm \"Khóa động cơ\" hoặc \"Đặt gốc tại đây\".",

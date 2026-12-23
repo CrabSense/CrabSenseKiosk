@@ -105,7 +105,10 @@ public sealed record BoardRail(
     int? LimitOpen = null,
     int? CalibrationPhase = null,
     decimal? MaxX = null,
-    decimal? MaxZ = null)
+    decimal? MaxZ = null,
+    bool LimitObserving = false,
+    int? LimitOpenMs = null,
+    int? LimitOpenCount = null)
 {
     public bool Moving => string.Equals(State, "moving", StringComparison.OrdinalIgnoreCase);
 }

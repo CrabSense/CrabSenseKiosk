@@ -1,5 +1,6 @@
 using CrabSenseKiosk.DTOs;
 using CrabSenseKiosk.Services;
+using CrabSenseKiosk.Services.Rail;
 using Microsoft.AspNetCore.Mvc;
 
 namespace CrabSenseKiosk.Controllers;
@@ -27,7 +28,8 @@ public sealed class TelemetryController : ControllerBase
     /// <summary>ESP32 gửi dữ liệu realtime vào Kiosk qua mạng LAN.</summary>
     [HttpPost("/telemetry")]
     [HttpPost("/api/telemetry")]
-    public ActionResult<object> Ingest([FromBody] TelemetryPayload payload)
+    public async Task<ActionResult<object>> Ingest([FromBody] TelemetryPayload payload,
+        [FromServices] IRailBackend railBackend, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(payload.Mac))
             return BadRequest(new { ok = false, error = "mac is required" });
@@ -62,6 +64,12 @@ public sealed class TelemetryController : ControllerBase
             payload.IpAddress = (peer.IsIPv4MappedToIPv6 ? peer.MapToIPv4() : peer).ToString();
         var snapshot = _telemetry.Store(payload);
         _outbox.EnqueueAsync(snapshot, isRail: isRailBoard).GetAwaiter().GetResult();
+        if (isRailBoard && payload.LimitsEnabled is bool enabled && payload.LimitOpen is >= 0 and <= 15)
+        {
+            var sent = await railBackend.ReportAsync(new RailReport(acceptedCode, "limits",
+                LimitsEnabled: enabled, LimitOpen: payload.LimitOpen), ct);
+            if (sent != RailSend.Accepted) return StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
         _logger.LogInformation(
             "Received {ReadingCount} readings from ESP32 {Mac}",
             snapshot.Readings.Count,

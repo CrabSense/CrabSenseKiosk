@@ -17,6 +17,9 @@ public sealed class TelemetryPayload
     [JsonPropertyName("ipAddress")]
     public string? IpAddress { get; set; }
 
+    public bool? LimitsEnabled { get; set; }
+    public int? LimitOpen { get; set; }
+
     [JsonPropertyName("readings")]
     public List<TelemetryReadingDto> Readings { get; set; } = [];
 }

@@ -62,14 +62,14 @@ public sealed class RailTests : IDisposable
         _server.Job = Job("scheduled");
         await Once();
         Assert.Empty(_board.Commands);
-        Assert.Contains(_server.Reports, report => report.Event == "fail" && report.Reason!.Contains("bảo vệ công tắc NC"));
+        Assert.Contains(_server.Reports, report => report.Event == "fail" && report.Reason!.Contains("NC đang tắt"));
 
         _server.Reports.Clear();
         _board.State = _board.State with { LimitsEnabled = true, LimitOpen = 2 };
         _server.Job = Job("scheduled");
         await Once();
         Assert.Empty(_board.Commands);
-        Assert.Contains(_server.Reports, report => report.Event == "fail" && report.Reason!.Contains("biên đang hở"));
+        Assert.Contains(_server.Reports, report => report.Event == "fail" && report.Reason!.Contains("phải (GPIO45)"));
     }
 
     [Fact]
