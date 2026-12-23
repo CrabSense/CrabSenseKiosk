@@ -203,7 +203,7 @@ public sealed class RailRunner
         if (job.Kind is "home" or "manual" or "goto" or "immediate" or "scheduled" or "makeup"
             && (state.LimitsEnabled is null
                 || (state.LimitsEnabled == true
-                    && state.LimitOpen is null)
+                    && (state.LimitOpen is null || (job.Kind is "immediate" or "scheduled" or "makeup" && state.LimitOpen != 0)))
                 || ncOffBlocked))
         {
             var reason = state.LimitsEnabled is null || state.LimitOpen is null && !ncOffBlocked
