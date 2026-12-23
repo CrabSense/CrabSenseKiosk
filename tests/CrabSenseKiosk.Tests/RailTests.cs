@@ -49,10 +49,17 @@ public sealed class RailTests : IDisposable
     private Task Once() => _runner.RunOnceAsync(Device, Url, default);
 
     [Fact]
-    public async Task Motion_is_refused_before_board_command_when_nc_protection_is_off_or_open()
+    public async Task Manual_jog_is_allowed_when_nc_is_off_but_automatic_motion_requires_nc_and_closed_switches()
     {
         _board.State = _board.State with { LimitsEnabled = false, LimitOpen = 0 };
         _server.Job = Job("manual");
+        await Once();
+        Assert.Contains(_board.Commands, command => command.Command == "jog");
+        Assert.Contains(_server.Reports, report => report.Event == "moved");
+
+        _server.Reports.Clear();
+        _board.Commands.Clear();
+        _server.Job = Job("scheduled");
         await Once();
         Assert.Empty(_board.Commands);
         Assert.Contains(_server.Reports, report => report.Event == "fail" && report.Reason!.Contains("bảo vệ công tắc NC"));

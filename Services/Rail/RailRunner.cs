@@ -199,7 +199,9 @@ public sealed class RailRunner
             "Khung ray {Device}: việc {Kind} {Box} lần {Attempt}",
             deviceCode, job.Kind, job.BoxCode, job.Attempts + 1);
         if (job.Kind is "home" or "manual" or "goto" or "immediate" or "scheduled" or "makeup"
-            && (state.LimitsEnabled != true || state.LimitOpen != 0))
+            && (state.LimitsEnabled is null
+                || (state.LimitsEnabled == true && state.LimitOpen != 0)
+                || (state.LimitsEnabled == false && job.Kind != "manual")))
         {
             await FinishAsync(run, "fail", state,
                 "Không chạy ray: bảo vệ công tắc NC chưa bật hoặc có biên đang hở. Kiểm tra bốn công tắc trên Web.", ct);
