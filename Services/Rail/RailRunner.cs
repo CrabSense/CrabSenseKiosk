@@ -167,6 +167,13 @@ public sealed class RailRunner
             _toldUnhomed[deviceCode] = true;
         }
 
+        if (_outages.ContainsKey(deviceCode) && state.Homed && !state.Moving)
+        {
+            var synced = await _backend.ReportAsync(
+                new RailReport(deviceCode, "position_sync", X: state.X, Z: state.Z), ct);
+            if (synced == RailSend.Unreachable) return;
+        }
+
         var answer = await _backend.GetJobAsync(deviceCode, ct, state.Corners);
         if (!answer.Reached)
         {
@@ -203,7 +210,7 @@ public sealed class RailRunner
         if (job.Kind is "home" or "manual" or "goto" or "immediate" or "scheduled" or "makeup"
             && (state.LimitsEnabled is null
                 || (state.LimitsEnabled == true
-                    && (state.LimitOpen is null || (job.Kind != "manual" && state.LimitOpen != 0)))
+                    && (state.LimitOpen is null || (job.Kind is not ("manual" or "home") && state.LimitOpen != 0)))
                 || ncOffBlocked))
         {
             var reason = state.LimitsEnabled is null || state.LimitOpen is null && !ncOffBlocked
@@ -417,18 +424,12 @@ public sealed class RailRunner
     }
 
     /// <summary>
-    /// Mất liên lạc đủ lâu (với máy chủ hoặc với mạch) hay vừa có lỗi thì gửi "unzero".
+    /// Khi có lỗi chuyển động cần bỏ gốc thì gửi "unzero".
     /// Trả null khi mạch chưa bỏ gốc được: chưa nhận việc nào.
     /// </summary>
     private async Task<BoardRail?> ForgetOriginIfDueAsync(
         string deviceCode, string url, BoardRail state, CancellationToken ct)
     {
-        if (_outages.TryGetValue(deviceCode, out var outage) && !outage.Handled
-            && _now() - outage.Since >= TimeSpan.FromSeconds(_options.LostAfterSeconds))
-        {
-            outage.Handled = true;
-            MustForget(deviceCode);
-        }
         if (!_mustForget.ContainsKey(deviceCode))
             return state;
         var reply = await _board.SendAsync(url, new BoardCommand("unzero"), ct);
@@ -602,7 +603,10 @@ public sealed class RailRunner
 
         var started = _now();
         var heard = started;
+        DateTime? boardLostSince = null;
         var asked = started;
+        var positionReported = started;
+        (decimal X, decimal Z)? lastPosition = null;
         while (true)
         {
             await _wait(TimeSpan.FromMilliseconds(Math.Max(50, _options.BoardPollMilliseconds)), ct);
@@ -658,9 +662,32 @@ public sealed class RailRunner
             now = _now();
             if (state is not null)
             {
+                if (boardLostSince is { } lostAt)
+                {
+                    started += now - lostAt;
+                    boardLostSince = null;
+                }
                 heard = now;
                 if (state.LastId != command.Id)
                     return Failed("Mạch không còn giữ lệnh này (khởi động lại hoặc có lệnh khác).", true);
+                if (state.Moving && lastPosition != (state.X, state.Z)
+                    && now - positionReported >= TimeSpan.FromSeconds(1))
+                {
+                    positionReported = now;
+                    using var reportTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    reportTimeout.CancelAfter(TimeSpan.FromMilliseconds(500));
+                    try
+                    {
+                        var result = await _backend.ReportAsync(
+                            new RailReport(run.Device, "position", X: state.X, Z: state.Z), reportTimeout.Token);
+                        if (result == RailSend.Accepted)
+                            lastPosition = (state.X, state.Z);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        // Position updates are best-effort; motion monitoring must continue.
+                    }
+                }
                 if (!state.Moving && !state.LimitObserving)
                 {
                     return state.Result switch
@@ -673,10 +700,13 @@ public sealed class RailRunner
             }
             else if (now - heard >= TimeSpan.FromSeconds(_options.BoardLostSeconds))
             {
-                await StopAsync(run.Url, ct);
-                return Failed("Mất kết nối với mạch khi đang chạy.", true);
+                if (boardLostSince is null)
+                {
+                    boardLostSince = heard;
+                    _logger.LogWarning("Khung ray {Device}: mất liên lạc; chờ mạch gửi lại trạng thái.", run.Device);
+                }
             }
-            if (now - started >= MoveLimit(run.Job))
+            if (boardLostSince is null && now - started >= MoveLimit(run.Job))
             {
                 await StopAsync(run.Url, ct);
                 return Failed("Di chuyển quá thời gian cho phép.", true);
@@ -731,9 +761,7 @@ public sealed class RailRunner
             MustForget(run.Device);
         var report = new RailReport(
             run.Device, evt, run.Job.BoxId, run.Job.RunId, at?.X, at?.Z, reason,
-            at?.LimitsEnabled, at?.LimitOpen,
-            evt == "homed" && at?.LimitsEnabled == true ? at.MaxX : null,
-            evt == "homed" && at?.LimitsEnabled == true ? at.MaxZ : null);
+            at?.LimitsEnabled, at?.LimitOpen);
         RailSend sent;
         while ((sent = await _backend.ReportAsync(report, ct)) == RailSend.Unreachable)
         {
@@ -859,7 +887,7 @@ public sealed class RailRunner
         "limit_switch" => "ESP chưa xác nhận cả bốn công tắc đã đóng ổn định. Xem trạng thái từng biên trên Web.",
         "limits_disabled" => "Bảo vệ công tắc NC đang tắt. Bật trên Web và kiểm tra cả bốn công tắc trước khi chạy ray.",
         "limit_switch_or_pin_conflict" => "Không bật được bảo vệ: có công tắc đang hở hoặc GPIO bị dùng cho chức năng khác. Kiểm tra bốn chân NC và trạng thái từng biên.",
-        "use_home" => "Bốn công tắc đã bật. Dùng Tự tìm gốc và đo khung thay cho Đặt gốc thủ công.",
+        "use_home" => "Bốn công tắc đã bật. Dùng Tự tìm gốc thay cho Đặt gốc thủ công.",
         "home_timeout" => "Tự tìm gốc không chạm công tắc trong hành trình đã cấu hình. Kiểm tra hướng chạy, dây và hành trình tối đa.",
         "switch_open" => "Công tắc vẫn mở sau khi ray rút khỏi biên. Kiểm tra công tắc hoặc dây NC.",
         "size_invalid" => "Hành trình đo từ hai công tắc quá ngắn. Kiểm tra vị trí công tắc và hướng động cơ.",

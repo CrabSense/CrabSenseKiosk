@@ -404,7 +404,24 @@ public sealed class RailTests : IDisposable
 
         await Once();
 
-        Assert.Equal(new[] { "stopped", "upload" }, _server.Events);
+        Assert.Contains(_server.Reports, report => report.Event == "position" && report.X == 1 && report.Z == 1);
+        Assert.Equal(new[] { "stopped", "upload" }, _server.Events.Where(item => item != "position"));
+    }
+
+    [Fact]
+    public async Task Moving_rail_reports_changing_positions_before_arrival()
+    {
+        _server.Job = Job() with { SpeedPercent = 1 };
+        _board.MovingFor = 30;
+        _board.ProgressWhileMoving = true;
+
+        await Once();
+
+        var positions = _server.Reports.Where(report => report.Event == "position").ToArray();
+        Assert.True(positions.Length >= 2);
+        Assert.True(positions[^1].X > positions[0].X);
+        Assert.True(positions[^1].Z > positions[0].Z);
+        Assert.Equal(new[] { "stopped", "upload" }, _server.Events.Where(item => item != "position"));
     }
 
     // 2026-11-30 23:02 (+07): hình xem trực tiếp.
@@ -448,11 +465,12 @@ public sealed class RailTests : IDisposable
         await Once();
 
         Assert.DoesNotContain("unzero", _board.Log);
-        Assert.Empty(_server.Events);
+        Assert.Equal(new[] { "position_sync" }, _server.Events);
+        Assert.Contains(_server.Reports, report => report.Event == "position_sync" && report.X == 0 && report.Z == 0);
     }
 
     [Fact]
-    public async Task Long_idle_server_outage_forgets_the_origin_once()
+    public async Task Long_idle_server_outage_keeps_the_origin()
     {
         _server.Down = true;
         await Once();
@@ -462,12 +480,12 @@ public sealed class RailTests : IDisposable
         _server.Down = false;
         await Once();
 
-        Assert.Single(_board.Log, entry => entry == "unzero");
-        Assert.Equal(new[] { "unhomed" }, _server.Events);
+        Assert.DoesNotContain("unzero", _board.Log);
+        Assert.DoesNotContain("unhomed", _server.Events);
     }
 
     [Fact]
-    public async Task Board_back_after_a_long_silence_forgets_the_origin_before_taking_a_job()
+    public async Task Board_back_after_a_long_silence_keeps_the_origin()
     {
         _board.Online = false;
         await Once();
@@ -476,8 +494,8 @@ public sealed class RailTests : IDisposable
 
         await Once();
 
-        Assert.Equal("unzero", _board.Log[0]);
-        Assert.Equal("unhomed", _server.Events[0]);
+        Assert.DoesNotContain("unzero", _board.Log);
+        Assert.DoesNotContain("unhomed", _server.Events);
     }
 
     [Fact]
@@ -559,15 +577,15 @@ public sealed class RailTests : IDisposable
     }
 
     [Fact]
-    public async Task Board_silent_during_motion_is_a_fault()
+    public async Task Board_reconnects_during_motion_and_reports_final_position()
     {
-        _server.Job = Job();
-        _board.SilentAfterCommand = true;
+        _server.Job = Job("manual");
+        _board.SilentReadsAfterCommand = 30;
 
         await Once();
 
-        Assert.Equal("fault", Assert.Single(_server.Reports).Event);
-        Assert.Contains("stop", _board.Log);
+        Assert.Contains(_server.Reports, report => report.Event == "moved" && report.X == -15m);
+        Assert.DoesNotContain("stop", _board.Log);
     }
 
     [Fact]
@@ -578,7 +596,8 @@ public sealed class RailTests : IDisposable
 
         await Once();
 
-        Assert.Equal("fault", Assert.Single(_server.Reports).Event);
+        Assert.Contains(_server.Reports, report => report.Event == "position");
+        Assert.Equal("fault", Assert.Single(_server.Reports, report => report.Event == "fault").Event);
         Assert.Contains("stop", _board.Log);
     }
 
@@ -620,7 +639,7 @@ public sealed class RailTests : IDisposable
         _server.Job = null;
         await Once();
 
-        Assert.Equal(new[] { "lost", "upload" }, _server.Events);
+        Assert.Equal(new[] { "lost", "position_sync", "upload" }, _server.Events);
         Assert.Empty(_spool.Pending(Device));
         Assert.Null(_spool.KeptReport(Device));
     }
@@ -1076,9 +1095,10 @@ public sealed class RailTests : IDisposable
         public static readonly byte[] Jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 0xFF, 0xD9];
         public bool Online = true;
         public bool Forgets;
-        public bool SilentAfterCommand;
+        public int SilentReadsAfterCommand;
         public bool RefuseUnzero;
         public bool CompleteWithoutMoving;
+        public bool ProgressWhileMoving;
         public int MovingFor = 2;
         public string? Refuse;
         public byte[]? Picture = Jpeg;
@@ -1093,7 +1113,12 @@ public sealed class RailTests : IDisposable
 
         public Task<BoardRail?> StatusAsync(string baseUrl, CancellationToken ct)
         {
-            if (!Online || (SilentAfterCommand && _running is not null))
+            if (_running is not null && SilentReadsAfterCommand > 0)
+            {
+                SilentReadsAfterCommand--;
+                return Task.FromResult<BoardRail?>(null);
+            }
+            if (!Online)
                 return Task.FromResult<BoardRail?>(null);
             if (_running is { } command)
             {
@@ -1104,6 +1129,11 @@ public sealed class RailTests : IDisposable
                 var z = command.Command == "jog" && command.Axis == "z"
                     ? CompleteWithoutMoving ? _before!.Z : _before!.Z + (done ? command.Distance ?? 0 : 0)
                     : done ? command.Z ?? _before!.Z : _before!.Z + 1;
+                if (ProgressWhileMoving && !done)
+                {
+                    x = _before!.X + MovingFor - _left;
+                    z = _before.Z + MovingFor - _left;
+                }
                 State = new BoardRail(
                     done ? "idle" : "moving", true,
                     x, z,
