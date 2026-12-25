@@ -129,8 +129,8 @@ public sealed class RailRunner
         if (!state.LimitObserving && state.Error is { } limitError && limitError.StartsWith("limit_", StringComparison.Ordinal)
             && (!_toldLimitFault.TryGetValue(deviceCode, out var toldError) || toldError != limitError))
         {
-            var sent = await _backend.ReportAsync(new RailReport(deviceCode, "fault",
-                Reason: ExplainBoardFault(state), LimitsEnabled: state.LimitsEnabled, LimitOpen: state.LimitOpen), ct);
+            var sent = await _backend.ReportAsync(new RailReport(deviceCode, state.Homed ? "limit_stopped" : "fault",
+                X: state.X, Z: state.Z, Reason: ExplainBoardFault(state), LimitsEnabled: state.LimitsEnabled, LimitOpen: state.LimitOpen), ct);
             if (sent == RailSend.Unreachable) { Broken(deviceCode); return; }
             if (sent == RailSend.Accepted) _toldLimitFault[deviceCode] = limitError;
         }
@@ -297,8 +297,16 @@ public sealed class RailRunner
             await FinishAsync(run, "fail", null, "Lệnh di chuyển tay thiếu trục hoặc quãng đường.", ct);
             return;
         }
+        var commandId = CommandId(job);
+        var alreadyAccepted = before.LastId == commandId;
+        if (alreadyAccepted && before is { Moving: false, Result: "done" })
+        {
+            await FinishAsync(run, "moved", before, null, ct);
+            return;
+        }
+
         var motion = await MoveAsync(run, new BoardCommand(
-            "jog", CommandId(job), Axis: job.Axis, Distance: distance,
+            "jog", commandId, Axis: job.Axis, Distance: distance,
             Percent: job.SpeedPercent,
             MaxX: job.MaxX > 0 ? job.MaxX : null,
             MaxZ: job.MaxZ > 0 ? job.MaxZ : null), ct);
@@ -309,9 +317,9 @@ public sealed class RailRunner
             var actual = Math.Abs(job.Axis == "x" ? at.X - before.X : at.Z - before.Z);
             var expected = Math.Abs(distance);
             var tolerance = Math.Max(0.05m, expected * 0.01m);
-            if (Math.Abs(actual - expected) > tolerance)
+            if (!alreadyAccepted && Math.Abs(actual - expected) > tolerance)
                 await FinishAsync(run, "fault", at,
-                    $"ESP báo xong nhưng trục {job.Axis.ToUpperInvariant()} chỉ đổi {actual:0.##} mm; lệnh yêu cầu {expected:0.##} mm. Kiểm tra trạng thái driver và cơ khí.", ct);
+                    $"ESP báo xong nhưng trục {job.Axis.ToUpperInvariant()} chỉ đổi {actual:0.##} mm; lệnh yêu cầu {expected:0.##} mm. Tọa độ ESP không khớp quãng đường đã yêu cầu.", ct);
             else
                 await FinishAsync(run, "moved", at, null, ct);
         }
@@ -751,7 +759,9 @@ public sealed class RailRunner
     // Báo kết thúc một việc. Máy chủ không trả lời thì thử lại, quá hạn thì giữ lại để báo sau.
     private async Task FinishAsync(Run run, string evt, BoardRail? at, string? reason, CancellationToken ct)
     {
-        if (evt is "fail" or "fault")
+        if (evt == "fault" && at is { Homed: true, Error: "limit_left" or "limit_right" or "limit_bottom" or "limit_top" })
+            evt = "limit_stopped";
+        if (evt is "fail" or "fault" or "limit_stopped")
         {
             _logger.LogWarning("Khung ray {Device}: {Event} - {Reason}", run.Device, evt, reason);
             _archive?.RecordRailFailure(run.Device, evt, new DateTimeOffset(_now().ToUniversalTime()));
@@ -767,7 +777,7 @@ public sealed class RailRunner
         {
             if (ServerGone(run))
             {
-                if (evt == "fault")
+                if (evt is "fault" or "limit_stopped")
                     _spool.KeepReport(report);
                 else
                     KeepLost(run, "Kiosk mất liên lạc với máy chủ khi báo kết quả.");
@@ -776,7 +786,7 @@ public sealed class RailRunner
             await _wait(SendAgain, ct);
         }
         NoteReported(run.Device, evt, sent);
-        if (evt == "fault" && sent == RailSend.Accepted
+        if (evt is ("fault" or "limit_stopped") && sent == RailSend.Accepted
             && at?.Error is { } limitError && limitError.StartsWith("limit_", StringComparison.Ordinal))
             _toldLimitFault[run.Device] = limitError;
     }
@@ -889,7 +899,7 @@ public sealed class RailRunner
         "limit_switch_or_pin_conflict" => "Không bật được bảo vệ: có công tắc đang hở hoặc GPIO bị dùng cho chức năng khác. Kiểm tra bốn chân NC và trạng thái từng biên.",
         "use_home" => "Bốn công tắc đã bật. Dùng Tự tìm gốc thay cho Đặt gốc thủ công.",
         "home_timeout" => "Tự tìm gốc không chạm công tắc trong hành trình đã cấu hình. Kiểm tra hướng chạy, dây và hành trình tối đa.",
-        "switch_open" => "Công tắc vẫn mở sau khi ray rút khỏi biên. Kiểm tra công tắc hoặc dây NC.",
+        "switch_open" => "Công tắc hành trình đang hở hoặc bị ấn. Xem biên đang hở và kiểm tra công tắc hoặc dây NC.",
         "size_invalid" => "Hành trình đo từ hai công tắc quá ngắn. Kiểm tra vị trí công tắc và hướng động cơ.",
         "limit_left" => "ESP đã dừng xung khi đọc thấy công tắc biên trái (GPIO33) báo hở. Xem trạng thái hiện tại của biên trái trong mục Bảo vệ công tắc hành trình.",
         "limit_right" => "ESP đã dừng xung khi đọc thấy công tắc biên phải (GPIO45) báo hở. Xem trạng thái hiện tại của biên phải trong mục Bảo vệ công tắc hành trình.",

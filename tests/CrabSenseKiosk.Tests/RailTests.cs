@@ -226,6 +226,21 @@ public sealed class RailTests : IDisposable
     }
 
     [Fact]
+    public async Task Manual_jog_reports_existing_completion_when_the_same_job_is_delivered_again()
+    {
+        var job = Job("manual");
+        _server.Job = job;
+        _board.State = _board.State with { X = -15, LastId = RailRunner.CommandId(job), Result = "done" };
+
+        await Once();
+
+        Assert.Empty(_board.Commands);
+        var report = Assert.Single(_server.Reports);
+        Assert.Equal("moved", report.Event);
+        Assert.Equal(-15m, report.X);
+    }
+
+    [Fact]
     public async Task Manual_jog_reports_fault_when_board_says_done_without_position_change()
     {
         _server.Job = Job("manual");
