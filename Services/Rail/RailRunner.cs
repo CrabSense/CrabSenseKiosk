@@ -149,10 +149,10 @@ public sealed class RailRunner
                 Broken(deviceCode);
                 return;
             }
-            NoteMode(deviceCode, state.Manual);
+            if (told == RailSend.Accepted) NoteMode(deviceCode, state.Manual);
         }
 
-        // 2026-11-30 17:06 (+07): mạch mất gốc (mất điện, mất Wi-Fi, bị bắt bỏ gốc) thì báo máy chủ một lần.
+        // Retry until the backend accepts the loss of origin.
         if (state.Homed)
             _toldUnhomed.TryRemove(deviceCode, out _);
         else if (!_toldUnhomed.ContainsKey(deviceCode))
@@ -164,7 +164,7 @@ public sealed class RailRunner
                 Broken(deviceCode);
                 return;
             }
-            _toldUnhomed[deviceCode] = true;
+            if (told == RailSend.Accepted) _toldUnhomed[deviceCode] = true;
         }
 
         if (_outages.ContainsKey(deviceCode) && state.Homed && !state.Moving)
