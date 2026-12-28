@@ -90,6 +90,13 @@ try
     builder.Services.AddHttpClient("kiosk-hdf5")
         .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
     builder.Services.AddSingleton<IControllerRegistry, ControllerRegistry>();
+    builder.Services.AddSingleton(sp =>
+    {
+        var credentials = new DeviceCredentialCache();
+        foreach (var device in sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<EdgeGatewayOptions>>().Value.EdgeV2Devices)
+            credentials.RememberTrusted(device.DeviceCode, device.DeviceKey);
+        return credentials;
+    });
     builder.Services.AddSingleton<ControllerEndpointRegistry>();
     builder.Services.AddHostedService<EdgeCommandWorker>();
     builder.Services.AddSingleton<KioskMonitoringMetrics>();

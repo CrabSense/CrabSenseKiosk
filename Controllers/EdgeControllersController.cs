@@ -149,7 +149,13 @@ public sealed class EdgeControllersController : ControllerBase
             using var response = await client.SendAsync(request, ct);
             if (!response.IsSuccessStatusCode)
             {
-                _logger.LogWarning("BE register failed for {Code}: {Status}", code, response.StatusCode);
+                if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+                {
+                    var detail = await response.Content.ReadAsStringAsync(ct);
+                    if (detail.Length > 300) detail = detail[..300];
+                    _logger.LogWarning("BE register conflict for {Code}: {Detail}", code, detail);
+                }
+                else _logger.LogWarning("BE register failed for {Code}: {Status}", code, response.StatusCode);
                 if (!resolveRail && (int)response.StatusCode is (401 or 403 or 409)) _registry.Set(code, "Rejected");
                 return null;
             }

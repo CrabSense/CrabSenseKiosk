@@ -91,9 +91,42 @@ public sealed class TelemetryOutboxSyncTests : IDisposable
     private TelemetryOutbox Open() => new(new ConfigurationBuilder().AddInMemoryCollection(
         new Dictionary<string, string?> { ["Kiosk:DataPath"] = Path.Combine(_directory, "kiosk.db") }).Build());
 
-    private static EdgeCommandWorker Worker(TelemetryOutbox outbox, HttpClient client) => new(
+    [Fact]
+    public async Task Approved_device_telemetry_uses_its_own_key_without_persisting_it()
+    {
+        const string code = "CrabSense-A518";
+        var key = new string('a', 64);
+        var credentials = new DeviceCredentialCache();
+        Assert.True(credentials.Remember(code, key));
+        var outbox = Open();
+        await outbox.EnqueueAsync(new(code, "test-mac", null, DateTime.UtcNow,
+            [new() { Pin = 1, SensorCode = "float_1", Value = 1 }]));
+        using var client = new HttpClient(new FakeBackend(samples =>
+        {
+            var sample = Assert.Single(samples);
+            Assert.Equal("CrabSense-A518_float_1", sample.SensorCode);
+            return Receipt(Result(sample, true));
+        }, request =>
+        {
+            Assert.Equal(key, request.Headers.GetValues("X-Device-Key").Single());
+            Assert.False(request.Headers.Contains("X-Edge-Key"));
+        }));
+        await Worker(outbox, client, credentials).SyncTelemetryAsync("https://cloud.example", default);
+        Assert.Empty(await outbox.PendingAsync(10));
+        await using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = Path.Combine(_directory, "kiosk.db") }.ToString());
+        await db.OpenAsync();
+        await using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT count(*) FROM telemetry_outbox WHERE payload LIKE $key";
+        cmd.Parameters.AddWithValue("$key", $"%{key}%");
+        Assert.Equal(0L, (long)(await cmd.ExecuteScalarAsync())!);
+    }
+
+    private static EdgeCommandWorker Worker(TelemetryOutbox outbox, HttpClient client,
+        DeviceCredentialCache? credentials = null) => new(
         new TelemetryService(), new Factory(client), Options.Create(new EdgeGatewayOptions()),
-        new ControllerRegistry(), outbox, NullLogger<EdgeCommandWorker>.Instance);
+        new ControllerRegistry(), outbox, NullLogger<EdgeCommandWorker>.Instance,
+        credentials ?? new DeviceCredentialCache());
 
     private static object Result(FakeSample sample, bool success) =>
         new { sample.EventId, sample.SensorCode, success };
@@ -105,12 +138,14 @@ public sealed class TelemetryOutboxSyncTests : IDisposable
 
     private sealed record FakeSample(string DeviceCode, string SensorCode, string EventId);
 
-    private sealed class FakeBackend(Func<FakeSample[], HttpResponseMessage> respond) : HttpMessageHandler
+    private sealed class FakeBackend(Func<FakeSample[], HttpResponseMessage> respond,
+        Action<HttpRequestMessage>? inspect = null) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken ct)
         {
             Assert.Equal("/api/iot/sensor-data/batch", request.RequestUri!.AbsolutePath);
+            inspect?.Invoke(request);
             var body = await request.Content!.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
             return respond(body.GetProperty("measurements").Deserialize<FakeSample[]>(
                 new JsonSerializerOptions(JsonSerializerDefaults.Web))!);

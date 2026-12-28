@@ -14,6 +14,7 @@ public sealed class EdgeV2Device
     public string LocalIp { get; set; } = "";
     public string DeviceKey { get; set; } = "";
     public string LocalKey { get; set; } = "";
+    public long ClockOffsetSeconds { get; set; }
 }
 
 public sealed partial class EdgeV2Worker : BackgroundService
@@ -25,12 +26,14 @@ public sealed partial class EdgeV2Worker : BackgroundService
     private readonly KioskMonitoringMetrics? _metrics;
     private readonly Hdf5ArchiveJournal? _archive;
     private readonly Hdf5ControllerArchive? _controllerArchive;
+    private readonly DeviceCredentialCache? _credentials;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     public EdgeV2Worker(IHttpClientFactory clients, IOptions<EdgeGatewayOptions> options, ILogger<EdgeV2Worker> log,
         ControllerEndpointRegistry? endpoints = null,KioskMonitoringMetrics? metrics=null,
-        Hdf5ArchiveJournal? archive = null, Hdf5ControllerArchive? controllerArchive = null)
-        => (_clients, _options, _log, _endpoints, _metrics, _archive, _controllerArchive) =
-            (clients, options.Value, log, endpoints, metrics, archive, controllerArchive);
+        Hdf5ArchiveJournal? archive = null, Hdf5ControllerArchive? controllerArchive = null,
+        DeviceCredentialCache? credentials = null)
+        => (_clients, _options, _log, _endpoints, _metrics, _archive, _controllerArchive, _credentials) =
+            (clients, options.Value, log, endpoints, metrics, archive, controllerArchive, credentials);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -44,7 +47,8 @@ public sealed partial class EdgeV2Worker : BackgroundService
 
     private async Task RunDeviceAsync(EdgeV2Device d, CancellationToken ct)
     {
-        if (!Valid(d) || !Uri.TryCreate(_options.BackendUrl.TrimEnd('/') + "/", UriKind.Absolute, out var cloud)
+        if (!Valid(d, allowMissingDeviceKey: _credentials is not null)
+            || !Uri.TryCreate(_options.BackendUrl.TrimEnd('/') + "/", UriKind.Absolute, out var cloud)
             || cloud.Scheme != "https" || cloud.UserInfo.Length != 0 || cloud.Query.Length != 0 || cloud.Fragment.Length != 0)
         {
             _log.LogWarning("Edge V2 device {Code} not configured securely; disabled.", d.DeviceCode);
@@ -55,12 +59,14 @@ public sealed partial class EdgeV2Worker : BackgroundService
         {
             try
             {
+                var deviceKey = !string.IsNullOrWhiteSpace(d.DeviceKey) ? d.DeviceKey : _credentials?.Get(d.DeviceCode);
                 var address = !string.IsNullOrWhiteSpace(d.LocalIp) ? d.LocalIp
                     : lastVerified ?? _endpoints?.Candidate(d.DeviceCode);
-                if (address is not null && ControllerEndpointRegistry.IsPrivate(address))
+                if (deviceKey is not null && address is not null && ControllerEndpointRegistry.IsPrivate(address))
                 {
-                    var target = new EdgeV2Device { DeviceCode = d.DeviceCode, DeviceKey = d.DeviceKey, LocalKey = d.LocalKey, LocalIp = address };
+                    var target = new EdgeV2Device { DeviceCode = d.DeviceCode, DeviceKey = deviceKey, LocalKey = d.LocalKey, LocalIp = address, ClockOffsetSeconds = d.ClockOffsetSeconds };
                     await CycleAsync(target, cloud, ct);
+                    d.ClockOffsetSeconds = target.ClockOffsetSeconds;
                     _metrics?.MarkEdgeSync();
                     lastVerified = address;
                 }
@@ -130,8 +136,7 @@ public sealed partial class EdgeV2Worker : BackgroundService
             var channel = 0;
             var validChannel = action == "alloff"
                 ? cmd.GetProperty("channel").ValueKind == JsonValueKind.Null
-                : int.TryParse(cmd.GetProperty("channel").GetString(), out channel) && channels.Contains(channel)
-                    && (action != "on" || bound.Contains(channel));
+                : int.TryParse(cmd.GetProperty("channel").GetString(), out channel) && channels.Contains(channel);
             if (!validChannel || !cmd.TryGetProperty("inventoryRevision", out var rev) ||
                 rev.ValueKind != JsonValueKind.Number || rev.GetInt64() != revision)
             {
@@ -196,10 +201,10 @@ public sealed partial class EdgeV2Worker : BackgroundService
     private static Dictionary<string, object> Envelope(EdgeV2Device d, string kind, int seconds) => new()
     {
         ["protocol"] = 2, ["kind"] = kind, ["deviceCode"] = d.DeviceCode,
-        ["nonce"] = Guid.NewGuid().ToString(), ["expiresEpoch"] = DateTimeOffset.UtcNow.AddSeconds(seconds).ToUnixTimeSeconds()
+        ["nonce"] = Guid.NewGuid().ToString(), ["expiresEpoch"] = DateTimeOffset.UtcNow.AddSeconds(seconds + d.ClockOffsetSeconds).ToUnixTimeSeconds()
     };
 
-    private static async Task<JsonElement> LocalAsync(HttpClient client, EdgeV2Device d, Dictionary<string, object> env, CancellationToken ct)
+    private static async Task<JsonElement> LocalAsync(HttpClient client, EdgeV2Device d, Dictionary<string, object> env, CancellationToken ct, bool retryClock = true)
     {
         var raw = JsonSerializer.SerializeToUtf8Bytes(env, Json);
         using var request = new HttpRequestMessage(HttpMethod.Post, $"http://{d.LocalIp}/api/command");
@@ -207,7 +212,6 @@ public sealed partial class EdgeV2Worker : BackgroundService
         request.Content.Headers.ContentType = new("application/json");
         request.Headers.Add("X-Kiosk-Signature", Sign(d.LocalKey, raw));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-        response.EnsureSuccessStatusCode();
         var bytes = await ReadBoundedAsync(response, ct);
         if (!response.Headers.TryGetValues("X-Kiosk-Signature", out var values) || values.SingleOrDefault() is not string signature
             || signature.Length != 64 || !CryptographicOperations.FixedTimeEquals(
@@ -215,6 +219,20 @@ public sealed partial class EdgeV2Worker : BackgroundService
             throw new InvalidOperationException("Invalid ESP signature.");
         using var doc = JsonDocument.Parse(bytes);
         var data = doc.RootElement;
+        if (retryClock && response.StatusCode == HttpStatusCode.Conflict
+            && data.TryGetProperty("message", out var message) && message.GetString() == "expired_or_invalid_deadline"
+            && data.TryGetProperty("serverEpoch", out var epoch) && epoch.TryGetInt64(out var serverEpoch))
+        {
+            var offset = serverEpoch - DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (Math.Abs(offset) <= 300)
+            {
+                d.ClockOffsetSeconds = offset;
+                env["nonce"] = Guid.NewGuid().ToString();
+                env["expiresEpoch"] = serverEpoch + 4;
+                return await LocalAsync(client, d, env, ct, retryClock: false);
+            }
+        }
+        response.EnsureSuccessStatusCode();
         if (data.GetProperty("protocol").GetInt32() != 2
             || data.GetProperty("deviceCode").GetString() != d.DeviceCode
             || data.GetProperty("nonce").GetString() != (string)env["nonce"])
@@ -309,9 +327,10 @@ public sealed partial class EdgeV2Worker : BackgroundService
     private static string Sign(string key, byte[] raw) =>
         Convert.ToHexString(HMACSHA256.HashData(Encoding.ASCII.GetBytes(key), raw)).ToLowerInvariant();
 
-    private static bool Valid(EdgeV2Device d)
+    private static bool Valid(EdgeV2Device d, bool allowMissingDeviceKey = false)
     {
-        if (d.DeviceCode.Length > 100 || d.DeviceCode is "." or ".." || string.IsNullOrWhiteSpace(d.DeviceKey)
+        if (d.DeviceCode.Length > 100 || d.DeviceCode is "." or ".."
+            || (!allowMissingDeviceKey && string.IsNullOrWhiteSpace(d.DeviceKey))
             || !System.Text.RegularExpressions.Regex.IsMatch(d.DeviceCode, @"\A[A-Za-z0-9_.:-]+\z")
             || d.LocalKey.Length != 64 || d.LocalKey.Any(c => !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
             || (!string.IsNullOrWhiteSpace(d.LocalIp) && !ControllerEndpointRegistry.IsPrivate(d.LocalIp))) return false;

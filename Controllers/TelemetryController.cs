@@ -12,17 +12,20 @@ public sealed class TelemetryController : ControllerBase
     private readonly IControllerRegistry _controllers;
     private readonly TelemetryOutbox _outbox;
     private readonly ILogger<TelemetryController> _logger;
+    private readonly DeviceCredentialCache _deviceCredentials;
 
     public TelemetryController(
         ITelemetryService telemetry,
         IControllerRegistry controllers,
         TelemetryOutbox outbox,
-        ILogger<TelemetryController> logger)
+        ILogger<TelemetryController> logger,
+        DeviceCredentialCache deviceCredentials)
     {
         _telemetry = telemetry;
         _controllers = controllers;
         _outbox = outbox;
         _logger = logger;
+        _deviceCredentials = deviceCredentials;
     }
 
     /// <summary>ESP32 gửi dữ liệu realtime vào Kiosk qua mạng LAN.</summary>
@@ -60,6 +63,7 @@ public sealed class TelemetryController : ControllerBase
         }
 
         payload.DeviceCode = acceptedCode;
+        _deviceCredentials.Remember(acceptedCode, Request.Headers["X-Device-Key"].ToString().Trim());
         if (isRailBoard && HttpContext.Connection.RemoteIpAddress is { } peer)
             payload.IpAddress = (peer.IsIPv4MappedToIPv6 ? peer.MapToIPv4() : peer).ToString();
         var snapshot = _telemetry.Store(payload);

@@ -13,16 +13,20 @@ public sealed class EdgeCommandWorker : BackgroundService
     private readonly ILogger<EdgeCommandWorker> _logger;
     private readonly IControllerRegistry _controllers;
     private readonly TelemetryOutbox _outbox;
+    private readonly DeviceCredentialCache _deviceCredentials;
     private readonly Dictionary<string, DateTime> _lastForwarded = new(StringComparer.OrdinalIgnoreCase);
     private DateTime _lastHeartbeat = DateTime.MinValue;
     private long _lastOutboxId;
 
     private sealed record BatchMeasurement(
         string DeviceCode, string SensorCode, double Value, string Unit,
-        DateTime MeasuredAt, string? IpAddress, string EventId)
+        DateTime MeasuredAt, string? IpAddress, string EventId,
+        [property: JsonIgnore] string OriginalSensorCode)
     {
         [JsonIgnore]
-        public TelemetryReceiptKey Key => new(EventId, SensorCode);
+        public TelemetryReceiptKey Key => new(EventId, OriginalSensorCode);
+        [JsonIgnore]
+        public TelemetryReceiptKey CloudKey => new(EventId, SensorCode);
     }
 
     private sealed record BatchResult(bool Success, List<MeasurementResult?>? Data);
@@ -34,7 +38,8 @@ public sealed class EdgeCommandWorker : BackgroundService
         IOptions<EdgeGatewayOptions> options,
         IControllerRegistry controllers,
         TelemetryOutbox outbox,
-        ILogger<EdgeCommandWorker> logger)
+        ILogger<EdgeCommandWorker> logger,
+        DeviceCredentialCache deviceCredentials)
     {
         _telemetry = telemetry;
         _httpClients = httpClients;
@@ -42,6 +47,7 @@ public sealed class EdgeCommandWorker : BackgroundService
         _controllers = controllers;
         _outbox = outbox;
         _logger = logger;
+        _deviceCredentials = deviceCredentials;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -151,9 +157,10 @@ public sealed class EdgeCommandWorker : BackgroundService
 
         var measurements = pending
             .SelectMany(item => item.Readings.Select(reading => new BatchMeasurement(
-                item.Snapshot.DeviceCode, reading.Key.SensorCode, reading.Reading.Value,
+                item.Snapshot.DeviceCode, CloudSensorCode(item.Snapshot.DeviceCode, reading.Key.SensorCode), reading.Reading.Value,
                 string.IsNullOrWhiteSpace(reading.Reading.Unit) ? "state" : reading.Reading.Unit,
-                item.Snapshot.ReceivedAt, item.Snapshot.IpAddress, reading.Key.EventId)));
+                item.Snapshot.ReceivedAt, item.Snapshot.IpAddress, reading.Key.EventId,
+                reading.Key.SensorCode)));
         // The BE authenticates a single device per batch and rejects unknown sensors before saving any item.
         var batches = measurements.GroupBy(item => (item.DeviceCode, item.SensorCode))
             .SelectMany(group => group.Chunk(1000));
@@ -184,7 +191,7 @@ public sealed class EdgeCommandWorker : BackgroundService
         for (var attempt = 0; attempt < 2 && batch.Length > 0; attempt++)
         {
             using var response = await PostTelemetryAsync(
-                client, $"{backend}/api/iot/sensor-data/batch", new { measurements = batch }, ct);
+                client, $"{backend}/api/iot/sensor-data/batch", new { measurements = batch }, batch[0].DeviceCode, ct);
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning("Offline telemetry batch failed for {DeviceCode}/{SensorCode}: {StatusCode}",
@@ -209,7 +216,7 @@ public sealed class EdgeCommandWorker : BackgroundService
                 .ToLookup(receipt => new TelemetryReceiptKey(receipt.EventId!, receipt.SensorCode!));
             foreach (var sample in batch)
             {
-                var matching = receipts[sample.Key];
+                var matching = receipts[sample.CloudKey];
                 if (matching.Count() == 1 && matching.Single().Success)
                     confirmed.Add(sample.Key);
             }
@@ -220,7 +227,7 @@ public sealed class EdgeCommandWorker : BackgroundService
 
             _logger.LogWarning("{Count} offline reading(s) still waiting for confirmation for {DeviceCode}/{SensorCode}",
                 batch.Count(sample => !confirmed.Contains(sample.Key)), batch[0].DeviceCode, batch[0].SensorCode);
-            if (batch.Length != data.Count || batch.Any(sample => receipts[sample.Key].Count() != 1))
+            if (batch.Length != data.Count || batch.Any(sample => receipts[sample.CloudKey].Count() != 1))
                 return;
             batch = batch[(firstUnconfirmed + 1)..].Where(sample => !confirmed.Contains(sample.Key)).ToArray();
         }
@@ -238,9 +245,9 @@ public sealed class EdgeCommandWorker : BackgroundService
             .Select(reading => new
         {
             deviceCode = snapshot.DeviceCode,
-            sensorCode = string.IsNullOrWhiteSpace(reading.SensorCode)
+            sensorCode = CloudSensorCode(snapshot.DeviceCode, string.IsNullOrWhiteSpace(reading.SensorCode)
                 ? $"float_{reading.Pin}"
-                : reading.SensorCode,
+                : reading.SensorCode),
             value = reading.Value,
             unit = string.IsNullOrWhiteSpace(reading.Unit) ? "state" : reading.Unit,
             measuredAt = snapshot.ReceivedAt,
@@ -258,7 +265,7 @@ public sealed class EdgeCommandWorker : BackgroundService
             return true;
 
         using var response = await PostTelemetryAsync(
-            client, $"{backend}/api/iot/sensor-data/batch", new { measurements = main }, ct);
+            client, $"{backend}/api/iot/sensor-data/batch", new { measurements = main }, snapshot.DeviceCode, ct);
         if (!response.IsSuccessStatusCode)
         {
             _logger.LogWarning(
@@ -271,7 +278,7 @@ public sealed class EdgeCommandWorker : BackgroundService
         if (extras.Count > 0)
         {
             using var extraResponse = await PostTelemetryAsync(
-                client, $"{backend}/api/iot/sensor-data/batch", new { measurements = extras }, ct);
+                client, $"{backend}/api/iot/sensor-data/batch", new { measurements = extras }, snapshot.DeviceCode, ct);
             if (!extraResponse.IsSuccessStatusCode)
             {
                 _logger.LogWarning(
@@ -288,15 +295,24 @@ public sealed class EdgeCommandWorker : BackgroundService
     /// POST telemetry kèm X-Edge-Key — BE đóng endpoint nếu thiếu/sai key.
     /// </summary>
     private async Task<HttpResponseMessage> PostTelemetryAsync(
-        HttpClient client, string url, object payload, CancellationToken ct)
+        HttpClient client, string url, object payload, string deviceCode, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, url)
         {
             Content = JsonContent.Create(payload)
         };
-        if (!string.IsNullOrWhiteSpace(_options.ApiKey))
+        var deviceKey = _deviceCredentials.Get(deviceCode);
+        if (deviceKey is not null)
+            request.Headers.Add("X-Device-Key", deviceKey);
+        else if (!string.IsNullOrWhiteSpace(_options.ApiKey))
             request.Headers.Add("X-Edge-Key", _options.ApiKey);
         return await client.SendAsync(request, ct);
     }
+
+    private static string CloudSensorCode(string deviceCode, string sensorCode) =>
+        deviceCode.StartsWith("CrabSense-", StringComparison.OrdinalIgnoreCase)
+        && sensorCode is "float_1" or "float_2" or "float_3" or "float_4"
+            ? $"{deviceCode}_{sensorCode}"
+            : sensorCode;
 
 }
