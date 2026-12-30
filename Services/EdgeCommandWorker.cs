@@ -310,8 +310,11 @@ public sealed class EdgeCommandWorker : BackgroundService
     }
 
     private static string CloudSensorCode(string deviceCode, string sensorCode) =>
-        deviceCode.StartsWith("CrabSense-", StringComparison.OrdinalIgnoreCase)
-        && sensorCode is "float_1" or "float_2" or "float_3" or "float_4"
+        (deviceCode.StartsWith("CrabSense-", StringComparison.OrdinalIgnoreCase)
+         || deviceCode.StartsWith("CTRL-", StringComparison.OrdinalIgnoreCase))
+        && (sensorCode is "float_1" or "float_2" or "float_3" or "float_4"
+            || sensorCode is "meter_v" or "meter_a" or "meter_w" or "meter_va"
+                or "meter_kwh" or "meter_hz" or "meter_pf" or "meter_min" or "meter_c")
             ? $"{deviceCode}_{sensorCode}"
             : sensorCode;
 

@@ -122,6 +122,28 @@ public sealed class TelemetryOutboxSyncTests : IDisposable
         Assert.Equal(0L, (long)(await cmd.ExecuteScalarAsync())!);
     }
 
+    [Fact]
+    public async Task Ras_controller_scopes_float_and_meter_codes_to_authenticated_device()
+    {
+        const string code = "CTRL-303E2E3A-36F3-477A-BBF8-139677B2B8FE";
+        var credentials = new DeviceCredentialCache();
+        Assert.True(credentials.Remember(code, new string('b', 64)));
+        var outbox = Open();
+        await outbox.EnqueueAsync(new(code, "test-mac", null, DateTime.UtcNow,
+            [new() { Pin = 13, SensorCode = "float_1", Value = 1 },
+             new() { Pin = 33, SensorCode = "meter_v", Value = 231.7 }]));
+        var seen = new HashSet<string>();
+        using var client = new HttpClient(new FakeBackend(samples =>
+        {
+            foreach (var sample in samples) seen.Add(sample.SensorCode);
+            return Receipt(samples.Select(sample => Result(sample, true)).ToArray());
+        }));
+        await Worker(outbox, client, credentials).SyncTelemetryAsync("https://cloud.example", default);
+        Assert.Contains($"{code}_float_1", seen);
+        Assert.Contains($"{code}_meter_v", seen);
+        Assert.Empty(await outbox.PendingAsync(10));
+    }
+
     private static EdgeCommandWorker Worker(TelemetryOutbox outbox, HttpClient client,
         DeviceCredentialCache? credentials = null) => new(
         new TelemetryService(), new Factory(client), Options.Create(new EdgeGatewayOptions()),
