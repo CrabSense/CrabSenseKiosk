@@ -44,7 +44,7 @@ internal static class BenchCommandAudit
         if(a.Version!=1||id==Guid.Empty||a.RequestId!=id||a.ConnectionId==Guid.Empty||
             !WireProtocol.BatchId(a.BootId)||a.Sequence==0||a.At==default||a.State!="send_attempt"||
             a.Request is null||a.Request.RequestId!=id||a.Request.Action is "stop" or "batchStatus" or "cleanStatus"||
-            WaterBenchSession.BuildCommand(a.Request) is not string command||command!=a.Command)
+            WaterBenchSession.BuildCommand(a.Request,allowLegacy:true) is not string command||command!=a.Command)
             throw new FormatException("Invalid command attempt.");
     }
     internal static void Validate(BenchCommandOutcome o,BenchCommandAttempt a,string hash)

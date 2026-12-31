@@ -29,14 +29,18 @@ public sealed partial class WaterBenchCrossIntegrationTests
     {
         foreach (bool master in new[] { true, false })
         {
+            string[] outputs = ["unused-y1", "sample-pump", "no2-drain", "no3-drain", "nh3-drain", "distilled-water-pump", "total-drain", "light"];
+            int[] pins = [20, 19, 21, 42, 41, 40, 39, 38];
             var ports = Enumerable.Range(0, master ? 19 : 13).Select(i => new
             {
-                portId = i == 0 ? master ? "reserve-vial-drain" : "reserve-dosing" : "port-" + i,
+                portId = master && i < 8 ? outputs[i] : i == 0 ? "reserve-dosing" : "port-" + i,
+                direction = "output", channel = i + 1, gpio = master && i < 8 ? pins[i] : 0,
+                kind = i switch { 0 => "relay", 1 or 5 => "relay_pump", 7 => "relay_light", _ => "relay_valve" },
                 discovery = "declared", remoteControl = false, assigned = i != 0
             });
             session.Feed(master, "INVENTORY " + JsonSerializer.Serialize(new
             {
-                schemaVersion = 1, revision = 2, role = master ? "master" : "slave",
+                schemaVersion = 1, revision = master ? 3 : 2, role = master ? "master" : "slave",
                 board = master ? "EITEK-WERS3-8IO-4AI" : "ESP32-S3-N16R8",
                 hardwareId = master ? Master : Slave, outputsEnabled = true,
                 rs485Enabled = true, cameraSupported = true, ports
@@ -150,17 +154,52 @@ public sealed partial class WaterBenchCrossIntegrationTests
             session.Feed(true, "GW HELLO " + JsonSerializer.Serialize(new
             { version = 1, nonce = hello["gw hello ".Length..], boot_id = Boot, last_seq = 0, uptime_ms = 100 }));
             FreshControlSession(session); await Exchange();
-            var profile = Command("assayProfile") with { Id = 1, Values = [100, 100, 200, 200, 100, 100] };
+            Assert.Equal("assay_profiles_required", session.ScheduleReadiness());
+            using (var early = await WebCommand(client, f, Command("cleanStart") with { Mask = 7 }))
+                Assert.Equal(HttpStatusCode.Conflict, early.StatusCode);
+            var profile = Command("assayProfile") with { Id = 1, Values = [0, 100, 200, 200, 100, 100] };
             await Queue(profile); var profileDelivery = Claimed(await Exchange());
             var waiting = runner.Dispatch(profileDelivery, 1); Assert.Equal("awaiting_ack", waiting.Status);
-            string uart = writes.Last(); Assert.EndsWith("no2 profile 100 100 200 200 100 100", uart);
+            string uart = writes.Last(); Assert.EndsWith("no2 profile 0 100 200 200 100 100", uart);
             uint sequence = uint.Parse(uart.Split(' ')[2]);
             session.Feed(true, "GW ACK " + JsonSerializer.Serialize(new
             { version = 1, boot_id = Boot, request_id = profile.RequestId.ToString("N"), seq = sequence,
                 accepted = true, reason = "accepted", uptime_ms = 110, batch_id = "" }));
             var acknowledged = runner.Reconcile(profile.RequestId); Assert.Equal("acknowledged", acknowledged.Status);
             await Exchange([acknowledged]); Assert.Equal("acknowledged", await State(profile.RequestId));
+            using (var saved = await Get(client, path + "/pump-profiles", f.Admin))
+            {
+                var draft = Assert.Single((await Data(saved)).GetProperty("profiles").EnumerateArray());
+                Assert.Equal(profile.Values, draft.GetProperty("values").Deserialize<uint[]>());
+                Assert.Equal(1, draft.GetProperty("id").GetInt32());
+            }
+            Assert.Equal(profile.Values, Status().GetProperty("pumpProfiles").GetProperty("assay").GetProperty("1").Deserialize<uint[]>());
             sent = writes.Count; Assert.Equal(acknowledged, runner.Dispatch(profileDelivery, 1)); Assert.Equal(sent, writes.Count);
+
+            Assert.Equal("assay_profiles_required", session.ScheduleReadiness());
+            Assert.False(session.TryCommand(new(Guid.NewGuid(), "manual", Mask: 7), out _));
+            Assert.Equal(sent, writes.Count);
+            for (int vial = 1; vial <= 3; vial++)
+            {
+                var rinse = Command("cleanProfile") with { Id = vial, Values = [0, 2000, 60000, (uint)vial * 400, 700, 2] };
+                await Queue(rinse);
+                var delivery = Claimed(await Exchange());
+                Assert.Equal("awaiting_ack", runner.Dispatch(delivery, 1).Status);
+                var line = writes.Last();
+                Assert.EndsWith($"clean profile {vial} 0 2000 60000 {vial * 400} 700 2", line);
+                Assert.False(Status().GetProperty("pumpProfiles").GetProperty("clean").TryGetProperty(vial.ToString(), out _));
+                session.Feed(true, "GW ACK " + JsonSerializer.Serialize(new
+                {
+                    version = 1, boot_id = Boot, request_id = rinse.RequestId.ToString("N"),
+                    seq = uint.Parse(line.Split(' ')[2]), accepted = true, reason = "accepted",
+                    uptime_ms = 110 + vial * 10, batch_id = ""
+                }));
+                var ack = runner.Reconcile(rinse.RequestId);
+                Assert.Equal("acknowledged", ack.Status);
+                await Exchange([ack]);
+                Assert.Equal(rinse.Values, Status().GetProperty("pumpProfiles").GetProperty("clean")
+                    .GetProperty(vial.ToString()).Deserialize<uint[]>());
+            }
 
             // A committed delivery whose HTTP response is lost is reconciled, never reissued.
             var lost = Command("batchStatus"); await Queue(lost); _ = Claimed(await Exchange());

@@ -428,12 +428,12 @@ public sealed partial class WaterBenchCrossIntegrationTests
             Assert.Equal(3,storage.Count);Assert.Equal(16,await db.WaterBenchEvidence.CountAsync(x=>x.StationId==f.Station));
             // Command and cleaning may share the same request/run GUID, but not their stream identity.
             var auditId=Guid.NewGuid();var auditConnection=Guid.NewGuid();var auditAt=DateTimeOffset.UtcNow;
-            var command=new BenchCommand(auditId,"cleanStart",Mask:1);
+            var command=new BenchCommand(auditId,"cleanStart",Mask:7);
             var attempt=new BenchCommandAttempt(1,auditId,f.Station,auditConnection,Boot,1,command,
                 WaterBenchSession.BuildCommand(command)!,auditAt);
             var attemptHash=spool.BeginCommand(attempt);
             spool.FinishCommand(new(1,auditId,auditConnection,Boot,1,attemptHash,"unknown","ack_timeout_no_replay",auditAt));
-            var cleaning=new BenchCleaningJournal(f.Station,auditConnection,Boot,auditId,1,spool);
+            var cleaning=new BenchCleaningJournal(f.Station,auditConnection,Boot,auditId,7,spool,wiringRevision:3);
             cleaning.Begin(auditAt);cleaning.Interrupt("ack_timeout_no_replay",auditAt);
             spool.StageAudits(f.Station);spool.StageAudits(f.Station);
             Assert.Equal(4,q.Scan().Pending);

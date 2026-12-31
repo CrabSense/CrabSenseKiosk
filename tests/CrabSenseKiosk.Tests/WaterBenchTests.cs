@@ -37,7 +37,14 @@ public sealed class WaterBenchTests
         Assert.Null(WaterBenchSession.BuildCommand(new(id,"manual",Mask:8)));
         Assert.Null(WaterBenchSession.BuildCommand(new(id,"pulse")));
         Assert.Null(WaterBenchSession.BuildCommand(new(id,"batch image 1 5\nstop")));
-        Assert.Equal("nh3 profile 100 200 300 400 500 600",WaterBenchSession.BuildCommand(new(id,"assayProfile",Id:3,Values:new uint[]{100,200,300,400,500,600})));
+        Assert.Equal("nh3 profile 0 200 300 400 500 600",WaterBenchSession.BuildCommand(new(id,"assayProfile",Id:3,Values:new uint[]{0,200,300,400,500,600})));
+        Assert.Null(WaterBenchSession.BuildCommand(new(id,"assayProfile",Id:3,Values:[1,200,300,400,500,600])));
+        Assert.Null(WaterBenchSession.BuildCommand(new(id,"cleanStart",Mask:1)));
+        Assert.Equal("clean start 7", WaterBenchSession.BuildCommand(new(id,"cleanStart",Mask:7)));
+        Assert.Null(WaterBenchSession.BuildCommand(new(id,"cleanRoute",Id:2)));
+        Assert.Equal("clean profile 2 0 8000 60000 2000 700 2",
+            WaterBenchSession.BuildCommand(new(id,"cleanProfile",Id:2,Values:[0,8000,60000,2000,700,2])));
+        Assert.Null(WaterBenchSession.BuildCommand(new(id,"cleanProfile",Id:2,Values:[0,8000,60000,2001,700,2])));
         Assert.Null(WaterBenchSession.BuildCommand(new(id,"cleanProfile",Id:4,Values:new uint[]{100,200,300,400,500,2})));
         Assert.Null(WaterBenchSession.BuildCommand(new(id,"cleanProfile",Id:1,Values:new uint[]{100,200,300,400,500,6})));
     }

@@ -6,6 +6,24 @@ namespace CrabSenseKiosk.Tests;
 public class BenchTwinTests
 {
     [Fact]
+    public void SharedRinsePreservesOpenValvesAcrossTransitions()
+    {
+        var s=new BenchTwinBuffer();
+        var now=DateTimeOffset.UtcNow;
+        s.Observe(false,"TWIN 1 0 1 0",now);
+        s.Observe(true,"TWIN 2 6 1 0 060",now);
+        Assert.Equal(60,s.Read(now)!.RelayMask);
+        s.Observe(true,"TWIN 2 3 1 0 028",now);
+        s.Observe(true,"TWIN 2 3 1 0 020",now);
+        Assert.Equal(new int?[]{60,28,20},s.Read(now)!.Recent.Select(x=>x.RelayMask));
+        s.Observe(true,"TWIN 2 6 1 0 124",now);
+        Assert.Null(s.Read(now));
+        s.Observe(false,"TWIN 1 0 1 0",now);
+        s.Observe(true,"TWIN 1 1 1 0",now);
+        Assert.Null(s.Read(now));
+    }
+
+    [Fact]
     public void BriefPulsesSurviveCoalescingAndDoNotRemainActive()
     {
         var source = new BenchTwinBuffer();

@@ -32,6 +32,30 @@ public sealed class BenchCleaningJournalTests:IDisposable
             S("route",7,mask,next,BenchCleanStatus.First(mask&~next),0),Now);
         Ack(j,verify.RequestId);
     }
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RevisionThreeHasOneRouteTwoFillsAndThreeVerifications(bool reportedTail)
+    {
+        var j=new BenchCleaningJournal(station,connection,Boot,run,7,Open(),wiringRevision:3);
+        j.Begin(Now);j.Observe(S("route",7,7,0,1,0),Now);Ack(j,run);
+        var r=new BenchCommand(Guid.NewGuid(),"cleanRoute",Id:1);j.Command(r,Now);
+        j.Observe(S("initial_drain",7,7,0,1,0),Now);Ack(j,r.RequestId);
+        Assert.Throws<FormatException>(()=>j.Observe(S("initial_total",7,7,0,1,0),Now));
+        foreach(int id in new[]{2,3})j.Observe(S("initial_drain",7,7,0,id,0),Now);
+        foreach(var (step,cycle) in new[]{("initial_total",0),("fill",1),("settle",1),("fill",2),("drain",2),("total",2),("verify",2)})
+            if(reportedTail || step!="drain")j.Observe(S(step,7,7,0,1,cycle),Now);
+        for(int id=1;id<=3;id++)
+        {
+            var check=new BenchCommand(Guid.NewGuid(),"cleanVerify",Id:id);j.Command(check,Now);
+            j.Observe(id==3?S("complete",0,7,7,0,2):S("verify",7,7,(1<<id)-1,id+1,2),Now);
+            Ack(j,check.RequestId);
+        }
+        Assert.False(j.Unsettled);
+        Assert.Equal("firmware_complete_reported",j.State);
+        Assert.True(Json(Open().CleaningRuns(null,0,1,run)).GetProperty("inventoryComplete").GetBoolean());
+    }
+
     [Fact]
     public void ThreeVialsAndMultipleCyclesWithStatusBeforeAckReplay()
     {

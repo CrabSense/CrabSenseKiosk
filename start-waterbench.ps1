@@ -1,6 +1,10 @@
 # Run only with loads isolated. Saves non-secret startup paths, not credentials.
-param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId,[switch]$Production,[guid]$BackendStationId,[switch]$EnableWebControl,[switch]$RequireScheduleApproval,[switch]$LocalTwin)
+param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId,[switch]$Production,[guid]$BackendStationId,[switch]$EnableWebControl,[switch]$RequireScheduleApproval,[switch]$LocalTwin,[switch]$SyncSensorDisplay,[switch]$LocalApi)
 $ErrorActionPreference='Stop'
+if($SyncSensorDisplay -and ($Production -or !$BackendStationId -or $BackendStationId -eq [guid]::Empty)){
+    throw 'Read-only sensor display requires a station ID and cannot run with Production.'
+}
+if($LocalApi -and !$SyncSensorDisplay){throw 'LocalApi requires SyncSensorDisplay.'}
 if($EnableWebControl -and (!$Production -or $BackendStationId -eq [guid]::Empty)){throw 'EnableWebControl requires Production and an explicit BackendStationId.'}
 if($RequireScheduleApproval -and !$Production){throw 'RequireScheduleApproval requires Production.'}
 Set-Location $PSScriptRoot
@@ -52,12 +56,22 @@ if($Production){
         if($EnableWebControl){$env:WaterBench__EnableBackendControl='true'}
     }
 }else{$env:WaterBench__AutoDispatchSchedule='false'}
-$httpsNames=@('Kestrel__Endpoints__Http__Url','Kestrel__Endpoints__Https__Url','Kestrel__Endpoints__Https__Certificate__Path','Kestrel__Endpoints__Https__Certificate__Password')
+if($SyncSensorDisplay){
+    $env:WaterBench__BackendStationId=$BackendStationId.ToString()
+    $env:WaterBench__EnableSensorDiagnosticSync='true'
+}
+$httpsNames=@('EdgeGateway__BackendUrl','Kestrel__Endpoints__Http__Url','Kestrel__Endpoints__Https__Url','Kestrel__Endpoints__Https__Certificate__Path','Kestrel__Endpoints__Https__Certificate__Password')
 $previous=@{}
 foreach($name in $httpsNames){$previous[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}
 $env:Kestrel__Endpoints__Http__Url='http://0.0.0.0:8090'
 $env:Kestrel__Endpoints__Https__Url="https://${KioskAddress}:8443"
 $env:Kestrel__Endpoints__Https__Certificate__Path=$CertificatePath
 $env:Kestrel__Endpoints__Https__Certificate__Password=$c.password
-try { & (Join-Path $PSScriptRoot 'start-kiosk.bat') }
+try {
+    if($LocalApi){
+        $env:EdgeGateway__BackendUrl='http://127.0.0.1:5080'
+        $env:Kestrel__Endpoints__Http__Url='http://127.0.0.1:8090'
+        & dotnet run --no-launch-profile
+    }else{ & (Join-Path $PSScriptRoot 'start-kiosk.bat') }
+}
 finally { foreach($name in $httpsNames){[Environment]::SetEnvironmentVariable($name,$previous[$name],'Process')}; foreach($name in @('WifiCertificatePassword','WifiMasterKey','WifiSlaveKey','LocalOperatorKey')){[Environment]::SetEnvironmentVariable('WaterBench__'+$name,$null,'Process')} }

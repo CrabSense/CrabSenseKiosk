@@ -4,15 +4,15 @@ using Microsoft.Extensions.Options;
 
 namespace CrabSenseKiosk.Services.WaterBench;
 
-internal sealed record TwinChange(long Sequence, DateTimeOffset At, int Local, int Dosing, int Vial);
+internal sealed record TwinChange(long Sequence, DateTimeOffset At, int Local, int Dosing, int Vial, int? RelayMask = null);
 internal sealed record TwinReading(long Sequence, DateTimeOffset ObservedAt, bool Linked, int Local,
-    int Dosing, int Vial, TwinChange[] Recent);
+    int Dosing, int Vial, TwinChange[] Recent, int? RelayMask = null);
 
 // Accessed under WaterBenchSession's gate. Keep short pulses even when an
 // upload is in flight. There is deliberately no persisted backlog or replay.
 internal sealed class BenchTwinBuffer
 {
-    private sealed record Board(int Output, bool Linked, int Vial, DateTimeOffset At);
+    private sealed record Board(int Output, bool Linked, int Vial, DateTimeOffset At, int RelayMask);
     private Board? _master, _slave;
     private long _sequence;
     private DateTimeOffset _lastSignal;
@@ -31,25 +31,36 @@ internal sealed class BenchTwinBuffer
 
     internal void Observe(bool master, string line, DateTimeOffset at)
     {
-        // Exactly "TWIN 1 <output> <link> <vial>" on an identified board.
-        if (line.Length != 12 || !line.StartsWith("TWIN 1 ", StringComparison.Ordinal) ||
+        // Revision 3 masters send a three-digit decimal mask. V1 carries one output.
+        bool grouped = master && line.Length == 16 && line.StartsWith("TWIN 2 ",StringComparison.Ordinal) && line[12]==' ';
+        if ((!grouped && (line.Length != 12 || !line.StartsWith("TWIN 1 ", StringComparison.Ordinal))) ||
             line[8] != ' ' || line[10] != ' ' || line[9] is not ('0' or '1') ||
-            line[7] is < '0' or > '7' || line[11] is < '0' or > '3' ||
-            (master ? line[7] == '6' : line[11] != '0'))
+            line[7] is < '0' or > '8' || line[11] is < '0' or > '3' ||
+            (master ? line[7]=='1' || line[7]=='6' && line[11]!='0' : line[7]=='8' || line[11]!='0'))
         {
             Reset();
             return;
         }
-        var sample = new Board(line[7]-'0', line[9]=='1', line[11]-'0', at);
+        int output=line[7]-'0', vialId=line[11]-'0';
+        int single=output==0?0:1<<(output-1), mask=single;
+        if (grouped && (!int.TryParse(line.AsSpan(13),System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,out mask) ||
+            mask!=single && (vialId!=0 || output==0 ||
+                (mask==60 ? output!=6 : (mask & ~28)!=0 || (mask & -mask)!=single))))
+        {
+            Reset();
+            return;
+        }
+        var sample = new Board(output,line[9]=='1',vialId,at,master?mask:0);
         if (master) _master = sample; else _slave = sample;
         if (_master is null || _slave is null) return;
         var oldest = _master.At < _slave.At ? _master.At : _slave.At;
         if (at-oldest > TimeSpan.FromSeconds(2)) { Reset(); return; }
         var linked = _master.Linked && _slave.Linked && (_master.Output == 0 || _slave.Output == 0);
         int local = linked ? _master.Output : 0, dosing = linked ? _slave.Output : 0;
-        int vial = linked ? _master.Vial : 0;
+        int vial = linked ? _master.Vial : 0, relayMask = linked ? _master.RelayMask : 0;
         bool changed = _latest is null || _latest.Linked != linked || _latest.Local != local ||
-            _latest.Dosing != dosing || _latest.Vial != vial;
+            _latest.Dosing != dosing || _latest.Vial != vial || _latest.RelayMask != relayMask;
         if (!changed && at-_lastSignal < TimeSpan.FromMilliseconds(650)) return;
         _lastSignal = at;
         _sequence++;
@@ -57,9 +68,9 @@ internal sealed class BenchTwinBuffer
         else if (changed)
         {
             if (_recent.Count >= 12) _recent.Dequeue();
-            _recent.Enqueue(new(_sequence,at,local,dosing,vial));
+            _recent.Enqueue(new(_sequence,at,local,dosing,vial,relayMask));
         }
-        _latest = new(_sequence,oldest,linked,local,dosing,vial,_recent.ToArray());
+        _latest = new(_sequence,oldest,linked,local,dosing,vial,_recent.ToArray(),relayMask);
         _signal.Writer.TryWrite(true);
     }
 

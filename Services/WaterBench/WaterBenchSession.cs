@@ -16,9 +16,10 @@ public sealed partial class WaterBenchSession
     private readonly CameraReceiver _camera = new();
     private readonly CameraReceiver _wifiProbeCamera = new();
     private Action<string>? _wifiSlaveWrite;
-    private long _wifiMasterPongAtMs, _wifiSlavePongAtMs;
+    private (long AtMs, string? IpAddress) _wifiMasterPong, _wifiSlavePong;
     private (uint Id, TaskCompletionSource<ReceivedFrame> Completion)? _wifiProbe;
-    private readonly SensorDiagnosticCache _sensorDiagnostic = new();
+    private readonly SensorDiagnosticCache _sensorDiagnostic;
+    private SlaveWifiDiagnostic? _slaveWifi;
     private readonly Hdf5ControllerArchive? _archive;
     private readonly Dictionary<uint,ImageLink> _links = new();
     private readonly Dictionary<uint,ReceivedFrame> _frames = new();
@@ -47,7 +48,23 @@ public sealed partial class WaterBenchSession
     private ClockObservation? _clock;
     private PendingCommand? _pending;
     private sealed record PendingCommand(Guid Id,uint Seq,string Action,long SentMs,string Boot,string AttemptSha256,
-        BenchOperatorPrompt? Prompt=null);
+        BenchOperatorPrompt? Prompt=null,int ProfileId=0,uint[]? ProfileValues=null);
+    private readonly Dictionary<int,uint[]> _assayProfiles=new(),_rinseProfiles=new();
+    private bool SharedFeed => _master is {} m && m.TryGetProperty("revision",out var r) && r.GetInt32()==3;
+    private bool TimingsReady(bool rinse,int mask)
+    {
+        var staged=rinse?_rinseProfiles:_assayProfiles;
+        uint[]? first=null;
+        foreach(var id in Enumerable.Range(1,3))
+        {
+            if((mask&(1<<(id-1)))==0)continue;
+            if(!staged.TryGetValue(id,out var values))return false;
+            first??=values;
+            var total=rinse?4:values.Length-1;
+            if(first[1]!=values[1] || first[rinse?4:first.Length-1]!=values[total])return false;
+        }
+        return first!=null;
+    }
     private sealed record ImageLink(string Batch,string Analyte,string Session,uint CaptureId,DateTimeOffset At,long MonotonicMs);
     private static long NowMs => (long)(Stopwatch.GetTimestamp() * (1000.0 / Stopwatch.Frequency));
 
@@ -55,6 +72,8 @@ public sealed partial class WaterBenchSession
     internal WaterBenchSession(WaterBenchOptions options,EvidenceSpool spool,Hdf5ControllerArchive? archive=null)
     {
         (_options,_spool)=(options,spool);
+        _sensorDiagnostic = new SensorDiagnosticCache(options.WifiSensorDiagnostics && options.DiagnosticConfigurationValid
+            ? WaterBenchFieldReference.Load(spool.Root, options.SlaveHardwareId) : null);
         _archive=archive;
         SyncQueue=new BenchSyncQueue(spool,options.BackendStationId);
         // Fail closed on EVERY supervised process start, even when the last write
@@ -77,11 +96,13 @@ public sealed partial class WaterBenchSession
         {
             InterruptCleaning("connection_replaced");InterruptTimeline("connection_replaced");EndUnknown("connection_replaced");
             _cleanJournal=null;
+            _assayProfiles.Clear();_rinseProfiles.Clear();
             ClearOperatorState();
             _sensorDiagnostic.Reset();
+            _slaveWifi=null;
             Twin.Reset();
             _wifiSlaveWrite=wifiSlaveWrite;
-            _wifiMasterPongAtMs=_wifiSlavePongAtMs=0;
+            _wifiMasterPong=_wifiSlavePong=default;
             _connection=Guid.NewGuid(); _write=write; _timeline=null;_nh3SampleEvent=_nh3ImageEvent=null;
             _master=_slave=_batch=_clean=_sample=null; _telemetry=null; _telemetryAt=null;
             _activeBatch=null; _startPending=false; _boot=null; _clock=null; _helloNonce=Guid.Empty; _pending=null; _lastSequence=0; _batchAtMs=_cleanAtMs=_telemetryAtMs=0; _sessions.Clear(); _links.Clear(); _frames.Clear(); _saved.Clear(); _camera.Reset();
@@ -105,8 +126,9 @@ public sealed partial class WaterBenchSession
             EndUnknown("disconnect");
             _wifiProbe?.Completion.TrySetException(new IOException("WaterBench connection closed."));
             _wifiProbeCamera.Reset(); _wifiSlaveWrite=null;
+            _slaveWifi=null;
             _sensorDiagnostic.Reset();
-            if(!commissioningPeerLoss) _wifiMasterPongAtMs=_wifiSlavePongAtMs=0;
+            if(!commissioningPeerLoss) _wifiMasterPong=_wifiSlavePong=default;
             _write=null; _master=_slave=null; _boot=null; _clock=null;
             ClearOperatorState();
             _batchAtMs=_cleanAtMs=_telemetryAtMs=0;_helloNonce=Guid.Empty;_camera.Reset(); _links.Clear(); _frames.Clear(); _saved.Clear();
@@ -114,19 +136,19 @@ public sealed partial class WaterBenchSession
         }
     }
 
-    internal void ObserveWifiPong(bool master)
+    internal void ObserveWifiPong(bool master, string? ipAddress = null)
     {
         lock (_gate)
         {
             if (_wifiSlaveWrite is null && (_options.EnableSupervisedControl || !_options.EnableIndependentWifiHeartbeat)) return;
-            if (master) _wifiMasterPongAtMs=NowMs;
-            else _wifiSlavePongAtMs=NowMs;
+            if (master) _wifiMasterPong=(NowMs,ipAddress);
+            else _wifiSlavePong=(NowMs,ipAddress);
         }
     }
 
     internal void CommissioningPeerOffline(bool master)
     {
-        lock(_gate) { if(master) _wifiMasterPongAtMs=0; else _wifiSlavePongAtMs=0; }
+        lock(_gate) { if(master) _wifiMasterPong=default; else _wifiSlavePong=default; }
     }
 
     internal bool NeedsWifiInventory(bool master)
@@ -145,11 +167,19 @@ public sealed partial class WaterBenchSession
                 string.IsNullOrWhiteSpace(_options.WifiListenAddress))) return null;
             if (!WireProtocol.HardwareId(_options.MasterHardwareId) || !WireProtocol.HardwareId(_options.SlaveHardwareId) ||
                 _options.MasterHardwareId==_options.SlaveHardwareId) return null;
-            var masterOnline=(_wifiSlaveWrite is not null || !_options.EnableSupervisedControl) && _wifiMasterPongAtMs!=0 && now-_wifiMasterPongAtMs<=3000;
-            var slaveOnline=(_wifiSlaveWrite is not null || !_options.EnableSupervisedControl) && _wifiSlavePongAtMs!=0 && now-_wifiSlavePongAtMs<=3000;
+            var canReport = _wifiSlaveWrite is not null || !_options.EnableSupervisedControl;
+            bool IsLive(long atMs) => canReport && atMs != 0 && now - atMs <= 3000;
+            var masterOnline=IsLive(_wifiMasterPong.AtMs);
+            var slaveOnline=IsLive(_wifiSlavePong.AtMs);
             // Keep the legacy pair payload conservative until BE supports independent flags.
             if(!_options.EnableIndependentWifiHeartbeat && (!masterOnline || !slaveOnline)) return null;
-            return new { masterHardwareId=_options.MasterHardwareId, slaveHardwareId=_options.SlaveHardwareId, masterOnline, slaveOnline };
+            return new
+            {
+                masterHardwareId = _options.MasterHardwareId, slaveHardwareId = _options.SlaveHardwareId,
+                masterOnline, slaveOnline,
+                masterIpAddress = masterOnline ? _wifiMasterPong.IpAddress : null,
+                slaveIpAddress = slaveOnline ? _wifiSlavePong.IpAddress : null
+            };
         }
     }
 
@@ -211,6 +241,7 @@ public sealed partial class WaterBenchSession
     private void Fault(string error)
     {
         Twin.Reset();
+        _assayProfiles.Clear();_rinseProfiles.Clear();
         _operatorPrompt=null;
         if(error is "gateway_sequence_conflict" or "unmatched_gateway_ack" or "gateway_boot_sequence_or_clock_changed")
             _gatewaySequenceUncertain=true;
@@ -318,6 +349,14 @@ public sealed partial class WaterBenchSession
     {
         lock(_gate)
         {
+            if(line.StartsWith("WB WIFI ",StringComparison.Ordinal))
+            {
+                if(!master && _wifiSlaveWrite is not null && _options.WifiSensorDiagnostics &&
+                   _options.DiagnosticConfigurationValid &&
+                   SlaveWifiDiagnostic.Parse(line,_options.SlaveHardwareId,NowMs) is { } diagnostic)
+                    _slaveWifi=diagnostic;
+                return;
+            }
             // Observation only. A bad/missing twin frame cannot enter the
             // command, evidence, sensor freshness or recovery paths.
             if(line.StartsWith("TWIN ",StringComparison.Ordinal))
@@ -403,7 +442,13 @@ public sealed partial class WaterBenchSession
                 ack.Accepted?"accepted":"rejected",ack.Reason,utc,ack,_clock?.Estimate(ack.UptimeMs,now)));
             bool cleanAck=_cleanJournal?.Ack(ack,utc)==true;
             _pending=null;_lastSequence=ack.Sequence;
-            if(ack.Accepted&&p.Action=="cleanReset")_cleanJournal=null;
+            if(ack.Accepted&&p.Action=="cleanReset"){_cleanJournal=null;_rinseProfiles.Clear();}
+            if(ack.Accepted&&p.Action=="batchReset")_assayProfiles.Clear();
+            if(p.ProfileValues is {} values){
+                var staged=p.Action=="cleanProfile"?_rinseProfiles:_assayProfiles;
+                if(ack.Accepted)staged[p.ProfileId]=values;
+                else staged.Remove(p.ProfileId);
+            }
             if(!ack.Accepted&&_operatorPrompt is null&&p.Prompt is {} prior&&CanRestoreOperatorPrompt(prior))
                 _operatorPrompt=prior;
             if(cleanAck&&_cleanJournal?.State=="interrupted_observed"){Fault("clean_ack_contradiction");return;}
@@ -590,7 +635,7 @@ public sealed partial class WaterBenchSession
     }
 
     internal SensorDiagnosticUpload? DiagnosticUpload(){lock(_gate)return _options.DiagnosticConfigurationValid&&_options.EnableSensorDiagnosticSync
-        ?_sensorDiagnostic.UploadDue(NowMs,DateTimeOffset.UtcNow,_options.BackendStationId,_options.DiagnosticPeer):null;}
+        ?_sensorDiagnostic.UploadDue(NowMs,DateTimeOffset.UtcNow,_options.BackendStationId,_options.DiagnosticPeer,_options.MasterHardwareId):null;}
     public object Snapshot()
     {
         lock(_gate)return new {
@@ -599,7 +644,9 @@ public sealed partial class WaterBenchSession
             gatewaySequenceUncertain=_gatewaySequenceUncertain,
             recoveryResetReadiness=new{batchReset=RecoveryResetReadinessLocked("batchReset"),cleanReset=RecoveryResetReadinessLocked("cleanReset")},
             startupInspectionRequired=true,historicalBatchRecoveryFailed=_historicalRecoveryFailed,recoveredBatches=_recoveredBatches,spoolCapacity=_spool.HasCapacity,
-            master=_master,slave=_slave,batch=_batch,clean=_clean,nh3Sample=_sample,
+            master=_master,slave=_slave,slaveWifi=_slaveWifi?.Snapshot(NowMs),batch=_batch,clean=_clean,nh3Sample=_sample,
+            pumpProfiles=SharedFeed?new{assay=new Dictionary<int,uint[]>(_assayProfiles),
+                clean=new Dictionary<int,uint[]>(_rinseProfiles)}:null,
             sensorDiagnosticsOnly=_options.SensorDiagnosticsOnly,sensorDiagnostics=_options.DiagnosticConfigurationValid?_sensorDiagnostic.Snapshot(NowMs):null,
             cleaningRunId=_cleanJournal?.RunId,cleaningJournalState=_cleanJournal?.State,physicalCleaningVerified=false,
             telemetry=_telemetry is null?null:new Dictionary<string,string>(_telemetry),telemetryReceivedAt=_telemetryAt,
@@ -642,7 +689,17 @@ public sealed partial class WaterBenchSession
         }
         catch(Exception ex) when(ex is InvalidOperationException or KeyNotFoundException or FormatException){return "invalid_readiness_status";}
     }
-    internal string ScheduleReadiness(){lock(_gate)return ReadinessLocked();}
+    internal string ScheduleReadiness()
+    {
+        lock(_gate)
+        {
+            // Check all three profiles before BenchSchedule consumes the slot.
+            // The operator may still start a ready subset manually.
+            var readiness = ReadinessLocked();
+            return readiness == "ready" && SharedFeed && !TimingsReady(false, 7)
+                ? "assay_profiles_required" : readiness;
+        }
+    }
     internal void ProbeScheduleReadiness()
     {
         lock(_gate)
@@ -688,10 +745,15 @@ public sealed partial class WaterBenchSession
             bool starting=request.Action is "manual" or "scheduled";
             if(starting&&_activeBatch is not null){message="Batch held.";return false;}
             if(starting&&ReadinessLocked()!="ready"){message=ReadinessLocked();return false;}
-            string? command=BuildCommand(request);
+            string? command=BuildCommand(request,allowLegacy:!SharedFeed);
             if(command is null)return false;
+            if(!SharedFeed && request.Action is ("assayProfile" or "cleanProfile") && request.Values?[0]==0)
+            {message="Shared pump control requires an EITEK revision 3 connection.";return false;}
+            if(SharedFeed&&starting&&!TimingsReady(false,request.Mask))
+            {message="Load matching sample and total drain times for all selected assays.";return false;}
             if(request.Action=="cleanStart")
             {
+                if(SharedFeed&&!TimingsReady(true,7)){message="Load all three matching rinse profiles.";return false;}
                 if(_cleanJournal?.Unsettled==true||_clean is null||_cleanAtMs==0||NowMs-_cleanAtMs>15000||
                     BenchCleanStatus.Parse(_clean.Value) is not {Step:"idle",StorageOk:true})
                 {message="Fresh idle cleaning status required.";return false;}
@@ -708,11 +770,12 @@ public sealed partial class WaterBenchSession
                 var attempt=new BenchCommandAttempt(1,request.RequestId,_options.BackendStationId,_connection,_boot,seq,
                     request,command,DateTimeOffset.UtcNow);
                 string digest=_spool.BeginCommand(attempt);
-                _pending=new(request.RequestId,seq,request.Action,NowMs,_boot,digest,_operatorPrompt);
+                _pending=new(request.RequestId,seq,request.Action,NowMs,_boot,digest,_operatorPrompt,request.Id,
+                    request.Action is "cleanProfile" or "assayProfile"?request.Values?.ToArray():null);
                 if(IsPromptAction(request.Action))_operatorPrompt=null;
                 if(request.Action=="cleanStart")
                 {
-                    _cleanJournal=new(_options.BackendStationId,_connection,_boot,request.RequestId,request.Mask,_spool);
+                    _cleanJournal=new(_options.BackendStationId,_connection,_boot,request.RequestId,request.Mask,_spool,wiringRevision:SharedFeed?3:null);
                     _cleanJournal.Begin(DateTimeOffset.UtcNow);
                 }
                 else if(request.Action is "cleanRoute" or "cleanVerify")_cleanJournal!.Command(request,DateTimeOffset.UtcNow);
@@ -726,16 +789,18 @@ public sealed partial class WaterBenchSession
             catch(FormatException){Fault("command_journal_invalid");return false;}
         }
     }
-    internal static string? BuildCommand(BenchCommand r)
+    internal static string? BuildCommand(BenchCommand r,bool allowLegacy=false)
     {
         static bool Pulse(uint x)=>x is >=1 and <=10000;
         static bool Volume(uint x)=>x is >=1 and <=65535;
         static string Numbers(uint[] v)=>string.Join(" ",v.Select(x=>x.ToString(CultureInfo.InvariantCulture)));
         var v=r.Values??Array.Empty<uint>();bool id=r.Id is >=1 and <=3,mask=r.Mask is >=1 and <=7;
-        if(r.Action=="assayProfile"&&id&&v.Length==(r.Id==2?7:6)&&Pulse(v[0])&&Pulse(v[1])&&
+        if(r.Action=="assayProfile"&&id&&v.Length==(r.Id==2?7:6)&&(v[0]==0||allowLegacy&&Pulse(v[0]))&&Pulse(v[1])&&
             v.Skip(2).Take(v.Length-4).All(Volume)&&Pulse(v[^2])&&Pulse(v[^1]))
             return (r.Id==1?"no2":r.Id==2?"no3":"nh3")+" profile "+Numbers(v);
-        if(r.Action=="cleanProfile"&&id&&v.Length==6&&Pulse(v[0])&&Pulse(v[1])&&v[2]<=60000&&Pulse(v[3])&&Pulse(v[4])&&v[5] is >=1 and <=5)
+        if(r.Action=="cleanProfile"&&id&&v.Length==6&&Pulse(v[1])&&Pulse(v[3])&&Pulse(v[4])&&
+           (v[0]==0&&v[2]==60000&&v[5]==2&&v[1]+v[3]<=10000 ||
+            allowLegacy&&Pulse(v[0])&&v[2]<=60000&&v[5] is >=1 and <=5))
             return $"clean profile {r.Id} "+Numbers(v);
         if(v.Length!=0)return null;
         return r.Action switch {
@@ -746,8 +811,8 @@ public sealed partial class WaterBenchSession
             "optical" when id=>$"batch optical {r.Id}",
             "image" when id&&r.CaptureId is >=1 and <=65536=>$"batch image {r.Id} {r.CaptureId}",
             "batchReset"=>"batch reset",
-            "cleanStart" when mask=>$"clean start {r.Mask}",
-            "cleanRoute" when id=>$"clean route {r.Id}",
+            "cleanStart" when r.Mask==7||allowLegacy&&mask=>$"clean start {r.Mask}",
+            "cleanRoute" when r.Id==1||allowLegacy&&id=>$"clean route {r.Id}",
             "cleanVerify" when id=>$"clean verify {r.Id}",
             "cleanReset"=>"clean reset",
             "batchStatus"=>"batch status",

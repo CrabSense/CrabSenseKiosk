@@ -3,14 +3,21 @@ using Microsoft.Extensions.Options;
 
 namespace CrabSenseKiosk.Services.WaterBench;
 
+internal sealed record FieldDisplay(DateTimeOffset ReferenceAt, double? TemperatureC, string TemperatureStatus,
+    double? Ph, string PhStatus, double? TdsPpm, string TdsStatus);
+
 internal sealed record SensorDiagnosticUpload(int Schema,Guid StationId,string Peer,long Boot,long Sequence,int AgeMs,
-    DateTimeOffset ObservedAt,int? PhPinMv,int? TdsPinMv,int? RtdRaw,int? RtdFault,bool Calibrated);
+    DateTimeOffset ObservedAt,int? PhPinMv,int? TdsPinMv,int? RtdRaw,int? RtdFault,bool Calibrated,
+    string? MasterHardwareId = null, FieldDisplay? FieldComparison = null);
 
 public sealed class BackendSensorDiagnosticWorker(IHttpClientFactory clients,IOptions<EdgeGatewayOptions> gateway,
     IOptions<WaterBenchOptions> options,WaterBenchSession session,ILogger<BackendSensorDiagnosticWorker> log):BackgroundService
 {
     internal static Uri? Endpoint(string root)
     {
+        // The development API listens only on this computer. All LAN/cloud URLs require HTTPS.
+        if (root.TrimEnd('/') == "http://127.0.0.1:5080")
+            return new Uri("http://127.0.0.1:5080/api/edge/water-bench/sensor-diagnostics");
         var existing=BackendBenchBatchSync.Endpoint(root);
         return existing is null?null:new Uri(existing,"/api/edge/water-bench/sensor-diagnostics");
     }
@@ -32,10 +39,10 @@ public sealed class BackendSensorDiagnosticWorker(IHttpClientFactory clients,IOp
                 request.Headers.Add("X-Kiosk-Key",key);
                 request.Content=JsonContent.Create(sample);
                 using var response=await client.SendAsync(request,ct);
-                if(!response.IsSuccessStatusCode)log.LogWarning("Raw sensor diagnostic rejected: {Status}",(int)response.StatusCode);
+                if(!response.IsSuccessStatusCode)log.LogWarning("WaterBench sensor diagnostic rejected: {Status}",(int)response.StatusCode);
             }
             catch(OperationCanceledException)when(ct.IsCancellationRequested){break;}
-            catch(Exception ex){log.LogWarning("Raw sensor diagnostic unavailable: {Type}",ex.GetType().Name);}
+            catch(Exception ex){log.LogWarning("WaterBench sensor diagnostic unavailable: {Type}",ex.GetType().Name);}
         }
     }
 }

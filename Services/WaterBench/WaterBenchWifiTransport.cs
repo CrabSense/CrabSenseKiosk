@@ -156,7 +156,7 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
                         lock(gate)
                         {
                             if(!peers.TryGetValue(peer.Master,out var current)||current!=peer) return;
-                            if(line=="WB PONG") session.ObserveWifiPong(peer.Master);
+                            if(line=="WB PONG") session.ObserveWifiPong(peer.Master,peer.IpAddress);
                             else if(paired && line.Length>0) session.Feed(peer.Master,line);
                         }
                     }
@@ -237,7 +237,9 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
             var expected = master ? options.WifiMasterKey : options.WifiSlaveKey;
             if (!CryptographicOperations.FixedTimeEquals(Convert.FromHexString(expected), Convert.FromHexString(hello[2]))) return null;
             log.LogInformation("WaterBench TLS peer accepted: {Role}", master ? "master" : "slave");
-            peer = new WifiPeer(master, tcp, tls, reader);
+            var address = (remote as IPEndPoint)?.Address;
+            if (address?.IsIPv4MappedToIPv6 == true) address = address.MapToIPv4();
+            peer = new WifiPeer(master, tcp, tls, reader, address?.ToString());
             return peer;
         }
         catch (Exception ex) when (ex is IOException or System.Security.Authentication.AuthenticationException ||
@@ -263,7 +265,7 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
             {
                 var line = await peer.Reader.ReadAsync(WireProtocol.MaxLine, timeout.Token);
                 silentSince = DateTime.UtcNow;
-                if (line == "WB PONG") session.ObserveWifiPong(peer.Master);
+                if (line == "WB PONG") session.ObserveWifiPong(peer.Master,peer.IpAddress);
                 else if (line.Length > 0) session.Feed(peer.Master, line);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -293,10 +295,11 @@ internal sealed class WaterBenchWifiTransport(WaterBenchOptions options, WaterBe
         }
     }
 
-    private sealed class WifiPeer(bool master, TcpClient tcp, SslStream tls, WifiLineReader reader) : IDisposable
+    private sealed class WifiPeer(bool master, TcpClient tcp, SslStream tls, WifiLineReader reader, string? ipAddress) : IDisposable
     {
         private readonly object writeLock = new();
         public bool Master => master;
+        public string? IpAddress => ipAddress;
         public WifiLineReader Reader => reader;
 
         public void Send(string line)

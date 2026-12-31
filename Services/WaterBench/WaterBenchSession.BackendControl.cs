@@ -27,13 +27,13 @@ public sealed partial class WaterBenchSession
         if(_operatorPrompt is {} old&&old.Action==action&&old.Channel==channel&&old.Step==step&&
             old.BatchId==_activeBatch&&old.CaptureId==capture)return;
         var message=action switch {
-            "route"=>"Xác nhận đã định tuyến đúng nguồn nước và cô lập ống mẫu.",
+            "route"=>SharedFeed?"Kiểm tra cả ba ly trước khi cấp mẫu. Y2 chỉ chạy một lần ở chỉ tiêu đầu tiên.":"Xác nhận đường cấp đến đúng ly.",
             "optical"=>"Xác nhận camera và vị trí chụp đã sẵn sàng.",
             "image"=>"Ảnh đã lưu. Xác nhận ảnh đúng mẫu để tiếp tục chu kỳ.",
-            "cleanRoute"=>"Xác nhận nguồn nước rửa, đường cấp và đường xả đã đúng.",
+            "cleanRoute"=>SharedFeed?"Kiểm tra đủ ba ly và đường xả. Mỗi lượt Y6 cấp 10 mL/ly. Sau 60 giây ngâm, Y3–Y5 mở cùng Y6.":"Kiểm tra nguồn nước rửa và đường xả.",
             "cleanVerify"=>"Kiểm tra ống mẫu đã được rửa và xác nhận quy trình vệ sinh.",
             _=>step switch {
-                "confirm_sample"=>"Xác nhận thể tích mẫu thực tế theo quy trình.",
+                "confirm_sample"=>"Kiểm tra đúng 5 mL nước mẫu trong ly đang xét trước khi thêm thuốc thử.",
                 "powder_add"=>"Xác nhận đã thêm bột thử NO3 theo quy trình.",
                 "powder_mix"=>"Lắc mẫu đủ 10 giây rồi xác nhận.",
                 _=>"Xác nhận đã trộn mẫu theo quy trình."
