@@ -10,7 +10,7 @@ public sealed class BenchRecoveryTests:IDisposable
         MasterHardwareId="000000000001",SlaveHardwareId="000000000002"};
     private EvidenceSpool Open()=>new(_root,1048576,100);
     private static JsonElement Status(WaterBenchSession s)=>JsonSerializer.SerializeToElement(s.Snapshot());
-    private void Identify(WaterBenchSession s)
+    private void Identify(WaterBenchSession s, bool outputsEnabled = true)
     {
         foreach(bool master in new[]{true,false})
         {
@@ -20,7 +20,7 @@ public sealed class BenchRecoveryTests:IDisposable
             s.Feed(master,"INVENTORY "+JsonSerializer.Serialize(new{schemaVersion=1,revision=2,
                 role=master?"master":"slave",board=master?"EITEK-WERS3-8IO-4AI":"ESP32-S3-N16R8",
                 hardwareId=master?_options.MasterHardwareId:_options.SlaveHardwareId,
-                outputsEnabled=true,rs485Enabled=true,cameraSupported=true,ports}));
+                outputsEnabled,rs485Enabled=true,cameraSupported=true,ports}));
         }
     }
     private static void Fresh(WaterBenchSession s,int dirty=0,int state=0,string local="0")
@@ -37,6 +37,86 @@ public sealed class BenchRecoveryTests:IDisposable
         s.Feed(true,"GW HELLO "+JsonSerializer.Serialize(new{version=1,nonce=hello["gw hello ".Length..],
             boot_id="0123456789abcdef",last_seq=0,uptime_ms=100}));
     }
+    [Fact]
+    public async Task CameraChecksRequireDisabledOutputsAndAnIdleReadOnlySession()
+    {
+        _options.EnableSupervisedControl=false;
+        _options.EnableCameraHealthSync=true;
+        _options.EnableSensorDiagnosticSync=true;
+        _options.WifiListenAddress="127.0.0.1";
+        _options.BackendStationId=Guid.NewGuid();
+        var master=new List<string>();
+        var slave=new List<string>();
+        var s=new WaterBenchSession(_options,Open());
+        s.Connected(master.Add,slave.Add);
+        Identify(s);
+        Handshake(s,master);
+        Fresh(s);
+        Assert.Null(await s.CheckCameraAsync(default));
+        Assert.Empty(slave);
+        s.Disconnected(true);
+        s.Connected(master.Add,slave.Add);
+        Identify(s,false);
+        Handshake(s,master);
+        Fresh(s,local:"1");
+        Assert.Null(await s.CheckCameraAsync(default));
+        Fresh(s);
+        _options.EnableBackendControl=true;
+        Assert.Null(await s.CheckCameraAsync(default));
+        _options.EnableBackendControl=false;
+        Assert.Empty(slave);
+        var pending=s.CheckCameraAsync(default);
+        Assert.Null(await s.CheckCameraAsync(default));
+        var command=Assert.Single(slave);
+        Assert.StartsWith("capture ",command);
+        s.Feed(false,"CAM ERROR "+command[8..]+" not_ready_or_busy");
+        Assert.Equal("failed",(await pending)?.Result);
+        var later=s.CheckCameraAsync(default);
+        s.Disconnected(true);
+        Assert.Null(await later);
+        Assert.All(master, cmd=>Assert.StartsWith("gw hello ",cmd));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReportsOnlyImageHealthAndDoesNotUploadAnImage(bool correctCrc)
+    {
+        _options.EnableSupervisedControl=false;
+        _options.EnableCameraHealthSync=true;
+        _options.EnableSensorDiagnosticSync=true;
+        _options.WifiListenAddress="127.0.0.1";
+        _options.BackendStationId=Guid.NewGuid();
+        var master=new List<string>();
+        var slave=new List<string>();
+        var s=new WaterBenchSession(_options,Open());
+        s.Connected(master.Add,slave.Add);
+        Identify(s,false);
+        Handshake(s,master);
+        Fresh(s);
+        using var image=new SkiaSharp.SKBitmap(160,120);
+        image.Erase(SkiaSharp.SKColors.Yellow);
+        using var jpeg=image.Encode(SkiaSharp.SKEncodedImageFormat.Jpeg,90);
+        var bytes=jpeg.ToArray();
+        var check=s.CheckCameraAsync(default);
+        var id=Assert.Single(slave)[8..];
+        var crc=WireProtocol.Crc32(bytes) ^ (correctCrc ? 0u : 1u);
+        s.Feed(false,$"CAM BEGIN {id} 1 160 120 {bytes.Length} {crc:x8}");
+        for(int i=0;i<bytes.Length;i+=32)
+            s.Feed(false,$"CAM DATA {id} {i} {Convert.ToHexString(bytes.AsSpan(i,Math.Min(32,bytes.Length-i)))}");
+        s.Feed(false,$"CAM END {id}");
+        var report=Assert.IsType<CameraHealthReport>(await check);
+        Assert.Equal(correctCrc ? "verified" : "failed", report.Result);
+        Assert.Equal(_options.BackendStationId,report.StationId);
+        Assert.Equal(5,JsonSerializer.SerializeToElement(report).EnumerateObject().Count());
+        Assert.False(Status(s).GetProperty("controlEnabled").GetBoolean());
+        Assert.False(Status(s).GetProperty("remoteControlEnabled").GetBoolean());
+        Assert.Empty(Status(s).GetProperty("savedCaptureIds").EnumerateArray());
+        Assert.Null(WaterBenchCameraHealthWorker.Endpoint("http://example.invalid"));
+        Assert.Equal("/api/edge/water-bench/camera-status",
+            WaterBenchCameraHealthWorker.Endpoint("https://api.example.invalid")?.AbsolutePath);
+    }
+
     [Fact]
     public void WifiHeartbeatFollowsLivePongsWithoutGatewayHandshake()
     {

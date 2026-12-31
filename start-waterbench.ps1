@@ -1,10 +1,11 @@
 # Run only with loads isolated. Saves non-secret startup paths, not credentials.
-param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId,[switch]$Production,[guid]$BackendStationId,[switch]$EnableWebControl,[switch]$RequireScheduleApproval,[switch]$LocalTwin,[switch]$SyncSensorDisplay,[switch]$LocalApi)
+param([string]$SettingsPath,[string]$CertificatePath,[string]$KioskAddress,[string]$MasterHardwareId,[string]$SlaveHardwareId,[switch]$Production,[guid]$BackendStationId,[switch]$EnableWebControl,[switch]$RequireScheduleApproval,[switch]$LocalTwin,[switch]$SyncSensorDisplay,[switch]$LocalApi,[switch]$SyncCameraStatus)
 $ErrorActionPreference='Stop'
 if($SyncSensorDisplay -and ($Production -or !$BackendStationId -or $BackendStationId -eq [guid]::Empty)){
     throw 'Read-only sensor display requires a station ID and cannot run with Production.'
 }
 if($LocalApi -and !$SyncSensorDisplay){throw 'LocalApi requires SyncSensorDisplay.'}
+if($SyncCameraStatus -and !$SyncSensorDisplay){throw 'SyncCameraStatus requires read-only SyncSensorDisplay.'}
 if($EnableWebControl -and (!$Production -or $BackendStationId -eq [guid]::Empty)){throw 'EnableWebControl requires Production and an explicit BackendStationId.'}
 if($RequireScheduleApproval -and !$Production){throw 'RequireScheduleApproval requires Production.'}
 Set-Location $PSScriptRoot
@@ -31,6 +32,7 @@ $san=($cert.Extensions | Where-Object {$_.Oid.Value -eq '2.5.29.17'} | ForEach-O
 if($san -notmatch ('(?<![0-9.])'+[regex]::Escape($KioskAddress)+'(?![0-9.])')){throw 'Certificate SAN does not contain the kiosk address.'}
 @{settingsPath=$SettingsPath;certificatePath=$CertificatePath;kioskAddress=$KioskAddress;masterHardwareId=$MasterHardwareId;slaveHardwareId=$SlaveHardwareId} | ConvertTo-Json | Set-Content $profilePath
 $env:WaterBench__Enabled='true'
+$env:WaterBench__EnableCameraHealthSync=$SyncCameraStatus.IsPresent.ToString()
 $env:WaterBench__EnableLocalTwin=$LocalTwin.IsPresent.ToString()
 $env:WaterBench__WifiListenAddress=$KioskAddress
 $env:WaterBench__WifiPort='8096'

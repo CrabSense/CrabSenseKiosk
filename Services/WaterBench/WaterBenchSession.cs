@@ -100,6 +100,7 @@ public sealed partial class WaterBenchSession
             ClearOperatorState();
             _sensorDiagnostic.Reset();
             _slaveWifi=null;
+            _cameraHealth = null;
             Twin.Reset();
             _wifiSlaveWrite=wifiSlaveWrite;
             _wifiMasterPong=_wifiSlavePong=default;
@@ -126,6 +127,7 @@ public sealed partial class WaterBenchSession
             EndUnknown("disconnect");
             _wifiProbe?.Completion.TrySetException(new IOException("WaterBench connection closed."));
             _wifiProbeCamera.Reset(); _wifiSlaveWrite=null;
+            _cameraHealth = null;
             _slaveWifi=null;
             _sensorDiagnostic.Reset();
             if(!commissioningPeerLoss) _wifiMasterPong=_wifiSlavePong=default;
@@ -387,8 +389,15 @@ public sealed partial class WaterBenchSession
                     if(_wifiProbe is { } probe&&parts.Length>=3&&uint.TryParse(parts[2],out var id)&&id==probe.Id)
                     {
                         if(parts[1]=="ERROR")probe.Completion.TrySetException(new IOException("Slave camera rejected the probe."));
-                        else if(_wifiProbeCamera.Feed(line,DateTimeOffset.UtcNow,NowMs) is { } frame)
-                            probe.Completion.TrySetResult(frame);
+                        else
+                        {
+                            try
+                            {
+                                if (_wifiProbeCamera.Feed(line,DateTimeOffset.UtcNow,NowMs) is { } frame)
+                                    probe.Completion.TrySetResult(frame);
+                            }
+                            catch (FormatException ex) { probe.Completion.TrySetException(ex); }
+                        }
                     }
                     return;
                 }
@@ -645,6 +654,7 @@ public sealed partial class WaterBenchSession
             recoveryResetReadiness=new{batchReset=RecoveryResetReadinessLocked("batchReset"),cleanReset=RecoveryResetReadinessLocked("cleanReset")},
             startupInspectionRequired=true,historicalBatchRecoveryFailed=_historicalRecoveryFailed,recoveredBatches=_recoveredBatches,spoolCapacity=_spool.HasCapacity,
             master=_master,slave=_slave,slaveWifi=_slaveWifi?.Snapshot(NowMs),batch=_batch,clean=_clean,nh3Sample=_sample,
+            cameraHealth=_cameraHealth,
             pumpProfiles=SharedFeed?new{assay=new Dictionary<int,uint[]>(_assayProfiles),
                 clean=new Dictionary<int,uint[]>(_rinseProfiles)}:null,
             sensorDiagnosticsOnly=_options.SensorDiagnosticsOnly,sensorDiagnostics=_options.DiagnosticConfigurationValid?_sensorDiagnostic.Snapshot(NowMs):null,
