@@ -24,7 +24,7 @@ internal sealed record BackendBenchCommand(Guid RequestId,Guid StationId,int Exp
                 (Action=="recovery"?InspectionConfirmed&&SlotId is null:!InspectionConfirmed&&SlotId is {} slot&&slot!=Guid.Empty);
         if(SlotId is not null||InspectionConfirmed&&Action is not ("batchReset" or "cleanReset"))return false;
         if(Action=="stop")return Id==0&&Mask==0&&CaptureId==0&&(Values is null||Values.Length==0);
-        if(WaterBenchSession.BuildCommand(ToBenchCommand()) is null)return false;
+        if(WaterBenchSession.BuildCommand(ToBenchCommand(),allowLegacy:true) is null)return false;
         if(Action is "manual" or "scheduled" or "cleanStart")return Id==0&&CaptureId==0;
         if(Action is "route" or "confirm" or "optical" or "cleanRoute" or "cleanVerify")
             return Mask==0&&CaptureId==0&&ExpectedPromptId is {} prompt&&prompt!=Guid.Empty;

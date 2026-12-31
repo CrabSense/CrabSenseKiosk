@@ -146,7 +146,7 @@ try
             builder.Services.AddHostedService<LocalBenchTwinWorker>();
         if(builder.Configuration.GetValue<bool>("WaterBench:EnableSensorDiagnosticSync"))
         {
-            builder.Services.AddHttpClient("water-bench-sensor-sync",c=>{c.Timeout=TimeSpan.FromSeconds(2);c.MaxResponseContentBufferSize=4096;})
+            builder.Services.AddHttpClient("water-bench-sensor-sync",c=>{c.Timeout=TimeSpan.FromSeconds(4);c.MaxResponseContentBufferSize=4096;})
                 .ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false});
             builder.Services.AddHostedService<BackendSensorDiagnosticWorker>();
         }

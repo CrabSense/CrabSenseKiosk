@@ -61,13 +61,23 @@ public class WaterBenchWifiReaderTests
             var session=new WaterBenchSession(options,new EvidenceSpool(root,1048576,100));
             var writes=new List<string>();
             session.Connected(writes.Add,writes.Add);
-            session.ObserveWifiPong(true); session.ObserveWifiPong(false);
+            session.ObserveWifiPong(true,"10.0.0.11");
+            session.ObserveWifiPong(false,"10.0.0.12");
+            var pair=JsonSerializer.SerializeToElement(session.WifiHeartbeatPeers());
+            Assert.Equal("10.0.0.11",pair.GetProperty("masterIpAddress").GetString());
+            Assert.Equal("10.0.0.12",pair.GetProperty("slaveIpAddress").GetString());
             session.Disconnected(commissioningPeerLoss:true);
             session.CommissioningPeerOffline(masterLost);
             var partial=JsonSerializer.SerializeToElement(session.WifiHeartbeatPeers());
             Assert.Equal(!masterLost,partial.GetProperty("masterOnline").GetBoolean());
             Assert.Equal(masterLost,partial.GetProperty("slaveOnline").GetBoolean());
+            Assert.Equal(masterLost ? null : "10.0.0.11",partial.GetProperty("masterIpAddress").GetString());
+            Assert.Equal(masterLost ? "10.0.0.12" : null,partial.GetProperty("slaveIpAddress").GetString());
             session.Connected(writes.Add,writes.Add);
+            session.ObserveWifiPong(masterLost,"10.0.0.15");
+            var rejoined=JsonSerializer.SerializeToElement(session.WifiHeartbeatPeers());
+            Assert.Equal("10.0.0.15",rejoined.GetProperty(masterLost ? "masterIpAddress" : "slaveIpAddress").GetString());
+            Assert.Null(rejoined.GetProperty(masterLost ? "slaveIpAddress" : "masterIpAddress").GetString());
             Assert.False(JsonSerializer.SerializeToElement(session.Snapshot()).GetProperty("recoveryRequired").GetBoolean());
             Assert.False(session.TryCommand(new(Guid.NewGuid(),"manual",Mask:7),out _));
             Assert.Empty(writes);
@@ -130,6 +140,17 @@ public class WaterBenchWifiReaderTests
             var replacement=await Connect(masterLost);
             using var replacementTcp=replacement.Tcp; using var replacementTls=replacement.Tls; using var replacementReader=replacement.Reader;
             await Ping(replacement); await Ping(survivor);
+            while (true)
+            {
+                var heartbeat=JsonSerializer.SerializeToElement(session.WifiHeartbeatPeers());
+                if(heartbeat.GetProperty("masterOnline").GetBoolean() && heartbeat.GetProperty("slaveOnline").GetBoolean())
+                {
+                    Assert.Equal("127.0.0.1",heartbeat.GetProperty("masterIpAddress").GetString());
+                    Assert.Equal("127.0.0.1",heartbeat.GetProperty("slaveIpAddress").GetString());
+                    break;
+                }
+                await Task.Delay(10,stop.Token);
+            }
             Assert.False(session.TryCommand(new(Guid.NewGuid(),"manual",Mask:7),out _));
         }
         finally

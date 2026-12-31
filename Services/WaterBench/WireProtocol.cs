@@ -15,13 +15,27 @@ internal static class WireProtocol
     {
         var role = master ? "master" : "slave";
         var board = master ? "EITEK-WERS3-8IO-4AI" : "ESP32-S3-N16R8";
-        if (e.GetProperty("schemaVersion").GetInt32() != 1 || e.GetProperty("revision").GetInt32() != 2 ||
+        var revision = e.GetProperty("revision").GetInt32();
+        if (e.GetProperty("schemaVersion").GetInt32() != 1 || (revision != 2 && !(master && revision == 3)) ||
             e.GetProperty("role").GetString() != role || e.GetProperty("board").GetString() != board ||
             e.GetProperty("hardwareId").GetString() != expected || !HardwareId(expected)) return false;
         var ports = e.GetProperty("ports").EnumerateArray().ToArray();
         if (ports.Length != (master ? 19 : 13) ||
             ports.Select(p => p.GetProperty("portId").GetString()).Distinct().Count() != ports.Length) return false;
-        var reserve = master ? "reserve-vial-drain" : "reserve-dosing";
+        if (revision == 3)
+        {
+            string[] ids = ["unused-y1","sample-pump","no2-drain","no3-drain","nh3-drain","distilled-water-pump","total-drain","light"];
+            int[] pins = [20,19,21,42,41,40,39,38];
+            for (int i = 0; i < ids.Length; i++)
+            {
+                string kind = i switch { 0 => "relay", 1 or 5 => "relay_pump", 7 => "relay_light", _ => "relay_valve" };
+                if (!ports.Any(p => p.GetProperty("portId").GetString() == ids[i] &&
+                    p.GetProperty("direction").GetString() == "output" && p.GetProperty("kind").GetString() == kind &&
+                    p.GetProperty("channel").GetInt32() == i+1 && p.GetProperty("gpio").GetInt32() == pins[i] &&
+                    p.GetProperty("assigned").GetBoolean() == (i != 0))) return false;
+            }
+        }
+        var reserve = master ? (revision == 3 ? "unused-y1" : "reserve-vial-drain") : "reserve-dosing";
         return ports.All(p => p.GetProperty("discovery").GetString() == "declared" && !p.GetProperty("remoteControl").GetBoolean())
             && ports.Any(p => p.GetProperty("portId").GetString() == reserve && !p.GetProperty("assigned").GetBoolean());
     }

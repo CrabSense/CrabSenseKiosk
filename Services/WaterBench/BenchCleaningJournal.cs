@@ -32,7 +32,9 @@ internal sealed record BenchCleanStatus(string Step,int DirtyMask,int SelectedMa
 }
 internal sealed record BenchCleanEvent(int Version,Guid RunId,Guid StationId,Guid ConnectionId,string BootId,
     int Sequence,string Type,DateTimeOffset At,int Mask,Guid? RequestId=null,string? Action=null,int? Vial=null,
-    BenchCleanStatus? Status=null,bool? Accepted=null,string? Reason=null);
+    BenchCleanStatus? Status=null,bool? Accepted=null,string? Reason=null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    int? WiringRevision=null);
 
 // Pure reducer used both before persistence and when reading immutable records.
 internal sealed class BenchCleanTimeline
@@ -52,13 +54,14 @@ internal sealed class BenchCleanTimeline
     {
         Need(e.Version==1&&e.RunId!=Guid.Empty&&e.ConnectionId!=Guid.Empty&&WireProtocol.BatchId(e.BootId)&&
             e.Sequence==Sequence+1&&e.Sequence<=MaxEvents&&e.At!=default&&e.Mask is >=1 and <=7);
+        Need(e.WiringRevision is null or 3 && (e.WiringRevision!=3 || e.Mask==7));
         if(Start is null)
         {
             Need(e.Type=="start"&&e.RequestId==e.RunId&&e.Action=="cleanStart"&&e.Status is null&&e.Accepted is null&&e.Vial is null);
             Start=e;PendingId=e.RequestId;PendingAction=e.Action;_requests.Add(e.RunId);State="start_attempt";Sequence=e.Sequence;return;
         }
         Need(e.RunId==Start.RunId&&e.StationId==Start.StationId&&e.ConnectionId==Start.ConnectionId&&
-            e.BootId==Start.BootId&&e.Mask==Start.Mask);
+            e.BootId==Start.BootId&&e.Mask==Start.Mask&&e.WiringRevision==Start.WiringRevision);
         switch(e.Type)
         {
             case "command":
@@ -90,6 +93,8 @@ internal sealed class BenchCleanTimeline
                 Need(next.StorageOk);
                 if(LastStatus is null)
                     Need(next.Step=="route"&&next.Vial==BenchCleanStatus.First(e.Mask)&&next.VerifiedMask==0&&(next.DirtyMask&e.Mask)==e.Mask);
+                else if(e.WiringRevision==3)
+                    SharedTransition(LastStatus,next,PendingAction,PendingVial);
                 else
                     Transition(LastStatus,next,e.Mask,PendingAction,PendingVial);
                 LastStatus=next;State=next.Step=="complete"?"firmware_complete_reported":"running_observed";break;
@@ -101,6 +106,36 @@ internal sealed class BenchCleanTimeline
             default:throw new FormatException("Unsupported cleaning event.");
         }
         Sequence=e.Sequence;
+    }
+    // Revision 3 fills every vial together. Revision 2 journals retain their original reducer.
+    private static void SharedTransition(BenchCleanStatus a,BenchCleanStatus b,string? pending,int? vial)
+    {
+        if(a.Step=="verify")
+        {
+            Need(pending=="cleanVerify" && vial==a.Vial && b.Cycle==2 &&
+                b.VerifiedMask==(a.VerifiedMask|BenchCleanStatus.Bit(a.Vial)));
+            if(a.Vial==3) Need(b.Step=="complete" && b.VerifiedMask==7 && b.Vial==0 && b.DirtyMask==0);
+            else Need(b.Step=="verify" && b.Vial==a.Vial+1 && b.DirtyMask==7);
+            return;
+        }
+        Need(a.DirtyMask==7 && b.DirtyMask==7 && b.VerifiedMask==0);
+        if(a.Step=="route")Need(pending=="cleanRoute" && vial==1);
+        var expected=(a.Step,a.Cycle) switch {
+            ("route",0)=>("initial_drain",1,0),
+            ("initial_drain",0) when a.Vial<3=>("initial_drain",a.Vial+1,0),
+            ("initial_drain",0)=>("initial_total",1,0),
+            ("initial_total",0)=>("fill",1,1),
+            ("fill",1)=>("settle",1,1),
+            ("settle",1)=>("fill",1,2),
+            // With a short tail, the firmware may observe all valves closed
+            // on its next tick and publish "total" without a separate drain event.
+            ("fill",2) when b.Step=="total"=>("total",1,2),
+            ("fill",2)=>("drain",1,2),
+            ("drain",2)=>("total",1,2),
+            ("total",2)=>("verify",1,2),
+            _=>throw new FormatException("Unexpected shared rinse transition.")
+        };
+        Need((b.Step,b.Vial,b.Cycle)==expected);
     }
     private static void Transition(BenchCleanStatus prior,BenchCleanStatus next,int mask,string? action,int? vial)
     {
@@ -126,7 +161,7 @@ internal sealed class BenchCleanTimeline
         Need(next.Cycle==cycle);
     }
 }
-internal sealed class BenchCleaningJournal(Guid station,Guid connection,string boot,Guid run,int mask,EvidenceSpool spool)
+internal sealed class BenchCleaningJournal(Guid station,Guid connection,string boot,Guid run,int mask,EvidenceSpool spool,int? wiringRevision=null)
 {
     private readonly List<BenchCleanEvent> _events=[];
     private BenchCleanTimeline _timeline=new();
@@ -135,7 +170,7 @@ internal sealed class BenchCleaningJournal(Guid station,Guid connection,string b
     internal bool Unsettled=>Active||_timeline.PendingId.HasValue;
     internal string State=>_timeline.State;
     internal Guid? PendingId=>_timeline.PendingId;
-    private BenchCleanEvent New(string type,DateTimeOffset at)=>new(1,run,station,connection,boot,_events.Count+1,type,at,mask);
+    private BenchCleanEvent New(string type,DateTimeOffset at)=>new(1,run,station,connection,boot,_events.Count+1,type,at,mask,WiringRevision:wiringRevision);
     private void Write(BenchCleanEvent e)
     {
         // Validate before append; state advances only after the immutable file is committed.
