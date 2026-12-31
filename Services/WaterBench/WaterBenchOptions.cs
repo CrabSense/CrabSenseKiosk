@@ -7,6 +7,7 @@ public sealed class WaterBenchOptions
     public bool EnableIndependentWifiHeartbeat { get; set; }
     public bool SensorDiagnosticsOnly { get; set; }
     public bool EnableSensorDiagnosticSync { get; set; }
+    public bool EnableCameraHealthSync { get; set; }
     public string SensorPeerMac { get; set; } = "";
     internal bool WifiSensorDiagnostics => !SensorDiagnosticsOnly && !string.IsNullOrWhiteSpace(WifiListenAddress);
     internal string DiagnosticPeer => WifiSensorDiagnostics ? SlaveHardwareId : SensorPeerMac;

@@ -142,6 +142,15 @@ try
     if (builder.Configuration.GetValue<bool>("WaterBench:Enabled"))
     {
         builder.Services.AddHostedService<WaterBenchWorker>();
+        if (builder.Configuration.GetValue<bool>("WaterBench:EnableCameraHealthSync"))
+        {
+            builder.Services.AddHttpClient("water-bench-camera-health", c =>
+            {
+                c.Timeout = TimeSpan.FromSeconds(8);
+                c.MaxResponseContentBufferSize = 4096;
+            }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+            builder.Services.AddHostedService<WaterBenchCameraHealthWorker>();
+        }
         if (OperatingSystem.IsWindows() && builder.Configuration.GetValue<bool>("WaterBench:EnableLocalTwin"))
             builder.Services.AddHostedService<LocalBenchTwinWorker>();
         if(builder.Configuration.GetValue<bool>("WaterBench:EnableSensorDiagnosticSync"))

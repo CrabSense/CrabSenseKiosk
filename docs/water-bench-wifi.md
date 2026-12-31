@@ -22,6 +22,21 @@ decode before returning the image. The probe is local diagnostic evidence and
 does not create an assay or upload a frame to Backend. Assay capture still uses
 the existing WF04 session and evidence validation.
 
+### Monitoring the station USB camera
+
+For the approved `CAM_WATER_BEND` camera, add `-SyncCameraStatus` to an existing
+`-SyncSensorDisplay -BackendStationId <station-id>` launch. This option is off
+by default and is incompatible with supervised control. Direct launches use
+`WaterBench__EnableCameraHealthSync=true` with the same read-only sensor settings.
+
+The Kiosk checks a fresh JPEG after startup and waits one minute between checks.
+Busy or disconnected sessions defer the check. The station ID, board IDs, time
+and verification outcome go to `/api/edge/water-bench/camera-status`. The image
+stays in memory. Inspect `cameraHealth` in the authenticated local status response
+to confirm that the backend acknowledged the check. A failed image keeps the
+previous successful frame time. Missing reports expire after three minutes by
+default, subject to the configured camera timeout.
+
 On an established-session disconnect, Kiosk closes both connections and
 records inspection required. Restart the boards and Kiosk only after checking
 the equipment. The transport does not replay queued commands after reconnect.
