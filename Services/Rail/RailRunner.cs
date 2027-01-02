@@ -117,14 +117,10 @@ public sealed class RailRunner
             _resendAfter.TryRemove(deviceCode, out _);
         }
 
-        if (state.LimitsEnabled is bool limitsEnabled && state.LimitOpen is int open
-            && (!_toldLimits.TryGetValue(deviceCode, out var previous)
-                || previous != (limitsEnabled, open)))
+        if (!await ReportLimitsAsync(deviceCode, state, ct))
         {
-            var sent = await _backend.ReportAsync(new RailReport(deviceCode, "limits",
-                LimitsEnabled: limitsEnabled, LimitOpen: open), ct);
-            if (sent == RailSend.Unreachable) { Broken(deviceCode); return; }
-            if (sent == RailSend.Accepted) _toldLimits[deviceCode] = (limitsEnabled, open);
+            Broken(deviceCode);
+            return;
         }
         if (!state.LimitObserving && state.Error is { } limitError && limitError.StartsWith("limit_", StringComparison.Ordinal)
             && (!_toldLimitFault.TryGetValue(deviceCode, out var toldError) || toldError != limitError))
@@ -210,7 +206,8 @@ public sealed class RailRunner
         if (job.Kind is "home" or "manual" or "goto" or "immediate" or "scheduled" or "makeup"
             && (state.LimitsEnabled is null
                 || (state.LimitsEnabled == true
-                    && (state.LimitOpen is null || (job.Kind is not ("manual" or "home") && state.LimitOpen != 0)))
+                    && (state.LimitOpen is null || (job.Kind is not ("manual" or "home") && state.LimitOpen != 0
+                        && !LeavesOpenLimits(job, state))))
                 || ncOffBlocked))
         {
             var reason = state.LimitsEnabled is null || state.LimitOpen is null && !ncOffBlocked
@@ -255,6 +252,15 @@ public sealed class RailRunner
                 await FinishAsync(run, "fail", null, $"Kiosk không hiểu việc \"{job.Kind}\".", ct);
                 break;
         }
+    }
+
+    internal static bool LeavesOpenLimits(RailJob job, BoardRail state)
+    {
+        return job.Kind is "goto" or "scheduled" && state.Homed
+            && state.LimitOpen is > 0 and <= 15 && state.LimitOpen is int mask
+            && job.X is decimal targetX && job.Z is decimal targetZ
+            && ((mask & 1) == 0 || targetX > state.X) && ((mask & 2) == 0 || targetX < state.X)
+            && ((mask & 4) == 0 || targetZ > state.Z) && ((mask & 8) == 0 || targetZ < state.Z);
     }
 
     // 2026-11-29 23:00 (+07): gửi phần đang chờ trên đĩa mà không cần mạch, ví dụ kiosk vừa khởi động
@@ -336,7 +342,7 @@ public sealed class RailRunner
             await FinishAsync(run, "fail", null, "Lệnh đưa camera tới điểm thiếu tọa độ.", ct);
             return;
         }
-        var motion = await MoveAsync(run, new BoardCommand(
+        var motion = await MoveToTargetAsync(run, new BoardCommand(
             "move", CommandId(job), X: x, Z: z,
             Percent: job.SpeedPercent, MaxX: job.MaxX, MaxZ: job.MaxZ), ct);
         if (motion.Cancelled)
@@ -345,6 +351,74 @@ public sealed class RailRunner
             await FinishAsync(run, "moved", at, null, ct);
         else
             await FinishAsync(run, motion.Fault ? "fault" : "fail", motion.FaultState, motion.Reason, ct);
+    }
+
+    private async Task<Motion> MoveToTargetAsync(Run run, BoardCommand move, CancellationToken ct)
+    {
+        var command = move;
+        var motion = await MoveAsync(run, command, ct);
+        for (var attempt = 1; motion.FaultState is
+             { LimitsEnabled: true, Error: "limit_left" or "limit_right" or "limit_bottom" or "limit_top" }; attempt++)
+        {
+            BoardRail? current;
+            var closedOnce = false;
+            var nextReport = DateTime.MinValue;
+            // Leave the ESP stopped while a switch is open, and still honor Stop or Home from the web.
+            while (true)
+            {
+                var active = await _backend.GetJobAsync(run.Device, ct);
+                if (active.Reached && !SameJob(run.Job, active.Job))
+                    return new Motion(null, true, null, false);
+                if (!active.Reached && ServerGone(run))
+                    return motion;
+                if (active.Reached)
+                    run.ServerLostSince = null;
+
+                current = await ObserveStatusAsync(run.Device, run.Url, ct);
+                if (current is { Manual: true } or { Moving: true } or { LimitsEnabled: false }
+                    || current is { Homed: true } && current.LastId != command.Id)
+                    return motion;
+                var ready = active.Reached && current is
+                    { LimitsEnabled: true, LimitOpen: 0, Moving: false, LimitObserving: false, Manual: false };
+                if (active.Reached && current is not null && (_now() >= nextReport || ready && closedOnce))
+                {
+                    var resuming = ready && closedOnce;
+                    await ReportLimitsAsync(run.Device, current, ct);
+                    var sent = await _backend.ReportAsync(new RailReport(
+                        run.Device, resuming ? "limit_continue" : "limit_wait",
+                        run.Job.BoxId, run.Job.RunId, current.X, current.Z, LimitsEnabled: current.LimitsEnabled,
+                        LimitOpen: current.LimitOpen), ct);
+                    if (sent == RailSend.Rejected)
+                        return motion;
+                    if (resuming && sent == RailSend.Accepted)
+                        break;
+                    nextReport = _now().AddSeconds(5);
+                }
+                closedOnce = ready;
+                await _wait(TimeSpan.FromMilliseconds(Math.Max(50, _options.BoardPollMilliseconds)), ct);
+            }
+
+            if (current is not { Homed: true })
+            {
+                var home = await MoveAsync(run, new BoardCommand(
+                    "home", move.Id + $"-h{attempt:x}", Percent: run.Job.SpeedPercent), ct);
+                if (home.Cancelled)
+                    return home;
+                if (home.Arrived is not { Homed: true, X: 0, Z: 0, LimitsEnabled: true } origin
+                    || (origin.LimitOpen != 0 && !LeavesOpenLimits(run.Job, origin)))
+                    return Failed(home.Reason ?? "Mạch chưa xác nhận về gốc để chạy lại tới điểm.", true);
+
+                var active = await _backend.GetJobAsync(run.Device, ct);
+                if (!active.Reached)
+                    return Failed("Mất liên lạc với máy chủ sau khi về gốc.", true);
+                if (!SameJob(run.Job, active.Job))
+                    return new Motion(null, true, null, false);
+            }
+
+            command = move with { Id = move.Id + $"-r{attempt:x}" };
+            motion = await MoveAsync(run, command, ct);
+        }
+        return motion;
     }
 
     // 2026-11-30 17:06 (+07): quản trị hệ thống xác nhận cụm camera đang nằm đúng vạch gốc. Mạch không chạy.
@@ -482,7 +556,7 @@ public sealed class RailRunner
             return;
         }
 
-        var motion = await MoveAsync(run, new BoardCommand(
+        var motion = await MoveToTargetAsync(run, new BoardCommand(
             "move", CommandId(job) + (stopped ? "-s" : ""), X: x, Z: z,
             Percent: job.SpeedPercent, MaxX: job.MaxX, MaxZ: job.MaxZ), ct);
         if (motion.Cancelled)
@@ -517,21 +591,8 @@ public sealed class RailRunner
                 await _board.SendAsync(run.Url, new BoardCommand("lamp", On: 1), ct);
                 await _wait(LampWarmUp, ct);
             }
-            bool IsAtStop(BoardRail? s) => s is { Homed: true, Moving: false, Manual: false, Result: "done" }
-                && s.LastId == at.LastId && s.X == at.X && s.Z == at.Z
-                && Math.Abs(s.X - x) <= 0.1m && Math.Abs(s.Z - z) <= 0.1m;
-            if (!IsAtStop(await _board.StatusAsync(run.Url, ct)))
-            {
-                await FinishAsync(run, "fail", at, "Mạch đã rời điểm chụp.", ct);
-                return;
-            }
             capturedAt = _now();
             jpeg = await _board.CaptureAsync(run.Url, ct);
-            if (!IsAtStop(await _board.StatusAsync(run.Url, ct)))
-            {
-                await FinishAsync(run, "fail", at, "Vị trí mạch thay đổi trong khi chụp.", ct);
-                return;
-            }
         }
         finally
         {
@@ -714,7 +775,7 @@ public sealed class RailRunner
                     _logger.LogWarning("Khung ray {Device}: mất liên lạc; chờ mạch gửi lại trạng thái.", run.Device);
                 }
             }
-            if (boardLostSince is null && now - started >= MoveLimit(run.Job))
+            if (boardLostSince is null && now - started >= MoveLimit(run.Job, command.Command == "home"))
             {
                 await StopAsync(run.Url, ct);
                 return Failed("Di chuyển quá thời gian cho phép.", true);
@@ -724,9 +785,9 @@ public sealed class RailRunner
 
     // 2026-11-30 22:54 (+07): tốc độ rất thấp thì cho thêm thời gian, tính theo hành trình dài nhất ở phần trăm đang đặt
     // (100 % là khoảng 200 mm/s trục ngang, 40 mm/s trục đứng; nhân đôi để dư).
-    private TimeSpan MoveLimit(RailJob job)
+    private TimeSpan MoveLimit(RailJob job, bool homing)
     {
-        if (job.Kind == "home") return TimeSpan.FromMinutes(12);
+        if (homing) return TimeSpan.FromMinutes(12);
         var percent = Math.Clamp(job.SpeedPercent, 1, 100);
         var slow = 2 * Math.Max((double)job.MaxX / (2.0 * percent), (double)job.MaxZ / (0.4 * percent));
         var normal = (double)_options.MoveTimeoutSeconds;
@@ -749,6 +810,18 @@ public sealed class RailRunner
         }
     }
 
+    private async Task<bool> ReportLimitsAsync(string device, BoardRail state, CancellationToken ct)
+    {
+        if (state.LimitsEnabled is not bool enabled || state.LimitOpen is not int open
+            || (_toldLimits.TryGetValue(device, out var previous) && previous == (enabled, open)))
+            return true;
+        var sent = await _backend.ReportAsync(new RailReport(device, "limits",
+            LimitsEnabled: enabled, LimitOpen: open), ct);
+        if (sent == RailSend.Accepted)
+            _toldLimits[device] = (enabled, open);
+        return sent != RailSend.Unreachable;
+    }
+
     private async Task<BoardRail?> ObserveStatusAsync(string device, string url, CancellationToken ct)
     {
         var state = await _board.StatusAsync(url, ct);
@@ -769,6 +842,12 @@ public sealed class RailRunner
         // 2026-11-30 17:06 (+07): lỗi chuyển động (kẹt, mất mạch giữa đường) thì vị trí không còn đáng tin.
         if (evt == "fault")
             MustForget(run.Device);
+        var limitFault = evt is ("fault" or "limit_stopped")
+            && at?.Error is ("limit_left" or "limit_right" or "limit_bottom" or "limit_top");
+        // The fault report can change the server's mask even when the switches close again
+        // before the next poll. Send the next reading regardless of the cached mask.
+        if (limitFault)
+            _toldLimits.TryRemove(run.Device, out _);
         var report = new RailReport(
             run.Device, evt, run.Job.BoxId, run.Job.RunId, at?.X, at?.Z, reason,
             at?.LimitsEnabled, at?.LimitOpen);

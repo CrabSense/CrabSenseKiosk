@@ -12,6 +12,19 @@ namespace CrabSenseKiosk.Tests;
 // 2026-11-29 20:30 (+07): thử luồng khung ray với máy chủ và mạch giả.
 public sealed class RailTests : IDisposable
 {
+    [Theory]
+    [InlineData(5, 119, 124, true)]
+    [InlineData(5, 119, 0, false)]
+    [InlineData(7, 119, 124, false)]
+    [InlineData(2, 119, 124, false)]
+    public void Point_move_leaves_open_home_switches_in_the_correct_direction(
+        int mask, int targetX, int targetZ, bool allowed)
+    {
+        var board = new BoardRail("idle", true, 0, 0, null, null, null, true, LimitsEnabled: true, LimitOpen: mask);
+        var job = Job("goto") with { X = targetX, Z = targetZ };
+        Assert.Equal(allowed, RailRunner.LeavesOpenLimits(job, board));
+    }
+
     private const string Device = "RailCam-AB12";
     private const string Url = "http://192.168.1.50";
     private readonly string _folder = Path.Combine(Path.GetTempPath(), "rail-test-" + Guid.NewGuid().ToString("N"));
@@ -47,6 +60,60 @@ public sealed class RailTests : IDisposable
             Guid.NewGuid(), attempts, 2, 80, 500, lamp, 800m, 600m, "B-01", kind != "home");
 
     private Task Once() => _runner.RunOnceAsync(Device, Url, default);
+
+    [Theory]
+    [InlineData("goto", true)]
+    [InlineData("goto", false)]
+    [InlineData("scheduled", true)]
+    [InlineData("scheduled", false)]
+    public async Task Limit_recovery_keeps_the_target_and_homes_only_if_origin_is_lost(string kind, bool homed)
+    {
+        var job = Job(kind);
+        _server.Job = job;
+        _board.OpenAfterFirstMoveTrip = 8;
+        _board.LoseOriginOnTrip = !homed;
+        var pollsWhileOpen = 0;
+        _server.OnAsk = _ =>
+        {
+            if (_board.State.LimitOpen != 8) return;
+            Assert.Single(_board.Commands);
+            if (++pollsWhileOpen == 3)
+                _board.State = _board.State with { LimitOpen = 0 };
+        };
+
+        await Once();
+
+        Assert.Equal(homed ? new[] { "move", "move" } : new[] { "move", "home", "move" },
+            _board.Commands.Select(command => command.Command));
+        Assert.Equal(3, pollsWhileOpen);
+        Assert.Equal((job.X, job.Z), (_board.Commands.Last().X, _board.Commands.Last().Z));
+        Assert.Equal(_board.Commands.Count, _board.Commands.Select(command => command.Id).Distinct().Count());
+        if (kind == "goto")
+            Assert.Equal(job.RunId, Assert.Single(_server.Reports.Where(report => report.Event == "moved")).RunId);
+        else
+        {
+            Assert.Equal(job.RunId, Assert.Single(_server.Uploads).RunId);
+            Assert.Single(_board.Log.Where(entry => entry == "capture"));
+        }
+        Assert.DoesNotContain(_server.Reports, report => report.Event is "limit_stopped" or "homed");
+    }
+
+    [Fact]
+    public async Task Cancelling_while_the_switch_is_open_keeps_the_rail_stopped()
+    {
+        _server.Job = Job("goto");
+        _board.OpenAfterFirstMoveTrip = 8;
+        _server.OnAsk = _ =>
+        {
+            if (_board.State.LimitOpen == 8)
+                _server.Job = null;
+        };
+
+        await Once();
+
+        Assert.Equal("move", Assert.Single(_board.Commands).Command);
+        Assert.DoesNotContain(_server.Reports, report => report.Event == "moved");
+    }
 
     [Fact]
     public async Task Manual_jog_is_allowed_when_nc_is_off_but_automatic_motion_requires_nc_and_closed_switches()
@@ -105,6 +172,7 @@ public sealed class RailTests : IDisposable
     public async Task Capture_moves_reports_stop_then_uploads_picture()
     {
         var job = _server.Job = Job(lamp: true);
+        _board.ReportMachineCoordinates = true;
 
         await Once();
 
@@ -114,7 +182,7 @@ public sealed class RailTests : IDisposable
         Assert.Equal($"k-{job.RunId:N}-0", move.Id);
         Assert.Equal(new[] { "move", "lamp1", "capture", "lamp0" }, _board.Log);
         var upload = Assert.Single(_server.Uploads);
-        Assert.Equal((job.BoxId!.Value, job.RunId!.Value, (decimal?)120.5m), (upload.BoxId, upload.RunId, upload.X));
+        Assert.Equal((job.BoxId!.Value, job.RunId!.Value, (decimal?)-120.5m), (upload.BoxId, upload.RunId, upload.X));
         Assert.Empty(_spool.Pending(Device));
     }
 
@@ -1114,6 +1182,9 @@ public sealed class RailTests : IDisposable
         public bool RefuseUnzero;
         public bool CompleteWithoutMoving;
         public bool ProgressWhileMoving;
+        public bool ReportMachineCoordinates;
+        public int? OpenAfterFirstMoveTrip;
+        public bool LoseOriginOnTrip;
         public int MovingFor = 2;
         public string? Refuse;
         public byte[]? Picture = Jpeg;
@@ -1137,6 +1208,14 @@ public sealed class RailTests : IDisposable
                 return Task.FromResult<BoardRail?>(null);
             if (_running is { } command)
             {
+                if (command.Command == "move" && OpenAfterFirstMoveTrip is int openAfterTrip)
+                {
+                    _running = null;
+                    OpenAfterFirstMoveTrip = null;
+                    var fault = State with { LastId = command.Id, Result = "fault", Error = "limit_top", LimitOpen = 8, Homed = !LoseOriginOnTrip };
+                    State = fault with { LimitOpen = openAfterTrip };
+                    return Task.FromResult<BoardRail?>(fault);
+                }
                 var done = _left-- <= 0;
                 var x = command.Command == "jog" && command.Axis == "x"
                     ? CompleteWithoutMoving ? _before!.X : _before!.X + (done ? command.Distance ?? 0 : 0)
@@ -1144,6 +1223,10 @@ public sealed class RailTests : IDisposable
                 var z = command.Command == "jog" && command.Axis == "z"
                     ? CompleteWithoutMoving ? _before!.Z : _before!.Z + (done ? command.Distance ?? 0 : 0)
                     : done ? command.Z ?? _before!.Z : _before!.Z + 1;
+                if (done && command.Command == "home")
+                    (x, z) = (0, 0);
+                if (done && command.Command == "move" && ReportMachineCoordinates)
+                    (x, z) = (-x, -z);
                 if (ProgressWhileMoving && !done)
                 {
                     x = _before!.X + MovingFor - _left;
